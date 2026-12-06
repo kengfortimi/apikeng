@@ -1,4047 +1,1597 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
-import os
-import re
-import sys
+import asyncio
 import json
-import time
-import uuid
-import signal
+import os
 import random
-import socket
-import hashlib
-import inspect
-import threading
-from collections import deque
-from contextlib import asynccontextmanager
+import time
+import tempfile
+import urllib.request
+import urllib.parse
+import platform
+import telegram.error
+from datetime import datetime, timedelta, timezone
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ChatPermissions
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters, CallbackQueryHandler
+from telegram.request import HTTPXRequest
+import logging
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
-from typing import Optional
+import aiohttp
+import yt_dlp
+import subprocess
+import re
+import io
 
-# Embedded environment configuration (no external env vars required)
-os.environ["PANEL_TOKEN"] = "KENG"
-os.environ["DATA_DIR"] = "/data" if os.path.isdir("/data") else "./data"
-os.environ["SOCKET_POOL"] = "1"
-os.environ["WS_WORKER_RECYCLE_SEC"] = "3600"
-os.environ["UVICORN_BACKLOG"] = "2048"
-os.environ["UVICORN_LIMIT_CONCURRENCY"] = "256"
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-import psutil
-import requests
-import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from instagrapi import Client
-from instagrapi.exceptions import BadPassword, ClientNeedsUpgradeError, TwoFactorRequired
-from pydantic import BaseModel
+PFP_DIR = os.path.join(os.path.dirname(__file__), "pfp_pool")
+os.makedirs(PFP_DIR, exist_ok=True)
+
+_http_session = None
+DOWNLOAD_SEMAPHORE = asyncio.Semaphore(15)
+
+async def get_http_session():
+    global _http_session
+    if _http_session is None:
+        _http_session = aiohttp.ClientSession()
+    return _http_session
+
+def escape_md(text):
+    chars = r'_*[]()~`>#+-=|{}.!'
+    return re.sub(f'([{re.escape(chars)}])', r'\\\1', text)
 
 try:
-    from igrapiweb import make_ig_web_socket
-    IGRAPIWEB_AVAILABLE = True
-except Exception:
-    make_ig_web_socket = None
-    IGRAPIWEB_AVAILABLE = False
+    import psutil
+except ImportError:
+    psutil = None
 
-# ======================== CONFIG ========================
+ADMIN_FILE = "dngrs.json"
+CONFIG_FILE = "dngr_config.json"
+START_TIME = time.time()
+TOTAL_MESSAGES_SENT = 0
+TOTAL_NC_CHANGES = 0
 
-PORT = 8080
-PANEL_TOKEN = "KENG"
-
-IG_APP_VERSION = "355.0.0.47.96"
-IG_VERSION_CODE = "656018442"
-IG_USER_AGENT = (
-    f"Instagram {IG_APP_VERSION} Android (34/14; 480dpi; 1080x2400; samsung; SM-S918B; dm3q; qcom; en_US; {IG_VERSION_CODE})"
-)
-
-DATA_DIR = os.environ["DATA_DIR"]
-os.makedirs(DATA_DIR, exist_ok=True)
-ACCOUNTS_FILE = os.path.join(DATA_DIR, "accounts.json")
-TEMPLATE_FILE = os.path.join(DATA_DIR, "template.json")
-WS_SESSIONS_FILE = os.path.join(DATA_DIR, "ws_sessions.json")
-
-DEFAULT_SINGLE_LINE_TEMPLATE = "<{TARGET}> Kɪ Mᴀᴀ Mᴏᴛɪ !< Gᴀɴᴅ Wᴀʟɪ> Rᴀɴᴅ!> <😎>"
-DEFAULT_GROUP_TITLE_TEMPLATE = "{TARGET} <⚡️>"
-LINE_GAPS_AFTER = [6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 1]
-
-EMOJI_POOL = [
-    "😎", "🦊", "🐉", "🦅", "🦂", "🦈", "🐺", "🦁",
-    "☄️", "💥", "🗡️", "🛡️", "👑", "💎", "🎯", "🧨",
-]
-
-SUBTLE_LINK_SLUGS = [
-    "r", "x", "q", "v", "k", "m", "n", "t",
-]
-
-WS_EMOJI_POOL = [
-    "😎", "🦁", "🐯", "🐺", "🦊", "🐉", "🦅", "🦉", "🦇", "🦈", "🐊", "🦂",
-    "🕷️", "🐍", "🦖", "☄️", "💥", "🔥", "🌪️", "🌊", "❄️", "💎", "👑", "🗡️",
-    "🛡️", "🎯", "🧨", "🚀",
-]
-WS_GC_EMOJI = "⚡️"
-WS_FOOTER = "\n\n\n\nScript by - ρ 𝕣 ꪜ 𝕣 अब्बू ☽"
-
-WS_UA_POOL = [
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
-    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-    "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-    "Mozilla/5.0 (Linux; Android 12; V2148A) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Mobile Safari/537.36",
-    "Mozilla/5.0 (Linux; Android 13; CPH2451) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3 Safari/605.1.15",
-]
-
-socket.setdefaulttimeout(8)
-
-WS_ROTATE_MIN = 1800
-WS_ROTATE_MAX = 5400
-WS_HEALTH_CHECK_MIN = 300
-WS_HEALTH_CHECK_MAX = 600
-WS_WORKER_RECYCLE_SEC = 3600
-
-MIN_SAFE_ADD_COOLDOWN = 20.0
-RENAME_PER_THREAD_GAP_SEC = 4.0
-
-WS_SOCKET_POOL = 1
-
-_MWS_PARAMS = set()
-if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None:
-    try:
-        _MWS_PARAMS = set(inspect.signature(make_ig_web_socket).parameters.keys())
-    except Exception:
-        _MWS_PARAMS = set()
-
-MAX_RETRIES = 5
-
-active_tasks: dict = {}
-multi_gc_jobs: dict = {}
-group_creator_jobs: dict = {}
-ws_sessions: dict = {}
-client_cache: dict = {}
-pending_2fa: dict = {}
-tasks_lock = threading.Lock()
-ws_lock = threading.Lock()
-store_lock = threading.Lock()
-logs_lock = threading.Lock()
-PANEL_LOGS = deque(maxlen=400)
-GLOBAL_MESSAGES_SENT = 0
-BOT_START_TIME = datetime.now()
-
-_accounts_cache: Optional[dict] = None
-_template_cache: Optional[dict] = None
-
-
-def append_panel_log(source: str, message: str):
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    entry = f"[{ts}] [{source}] {message}"
-    with logs_lock:
-        PANEL_LOGS.append(entry)
-    print(entry, flush=True)
-
-
-def _handle_exit_signal(signum, frame):
-    append_panel_log("SYS", f"Received signal {signum}, exiting immediately...")
-    os._exit(0)
-
-
-signal.signal(signal.SIGTERM, _handle_exit_signal)
-signal.signal(signal.SIGINT, _handle_exit_signal)
-
-
-# ======================== AUTH HELPER ========================
-
-def verify_auth(x_panel_token: Optional[str] = None, token_query: Optional[str] = None):
-    if not PANEL_TOKEN:
-        return
-    provided = (x_panel_token or token_query or "").strip()
-    if provided != PANEL_TOKEN:
-        raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing panel token")
-
-
-# ======================== PERSISTENCE ========================
-
-def load_saved_accounts() -> dict:
-    global _accounts_cache
-    if _accounts_cache is not None:
-        return dict(_accounts_cache)
-    with store_lock:
-        if _accounts_cache is not None:
-            return dict(_accounts_cache)
-        if not os.path.exists(ACCOUNTS_FILE):
-            _accounts_cache = {}
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, 'r') as f:
+                return json.load(f)
+        except:
             return {}
-        try:
-            with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            _accounts_cache = data if isinstance(data, dict) else {}
-        except Exception:
-            _accounts_cache = {}
-        return dict(_accounts_cache)
-
-
-def register_saved_account(username: str, ig_user_id=None, auth_method: str = "password"):
-    global _accounts_cache
-    with store_lock:
-        accounts = {}
-        if os.path.exists(ACCOUNTS_FILE):
-            try:
-                with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        accounts = loaded
-            except Exception:
-                accounts = {}
-
-        prev = accounts.get(username, {})
-        accounts[username] = {
-            "username": username,
-            "ig_user_id": str(ig_user_id) if ig_user_id is not None else prev.get("ig_user_id"),
-            "auth_method": auth_method,
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(accounts, f, indent=2)
-        _accounts_cache = dict(accounts)
-
-
-def delete_saved_account(username: str):
-    global _accounts_cache
-    with store_lock:
-        if os.path.exists(ACCOUNTS_FILE):
-            try:
-                with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-                    accounts = json.load(f)
-                if isinstance(accounts, dict) and username in accounts:
-                    del accounts[username]
-                    with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
-                        json.dump(accounts, f, indent=2)
-                    _accounts_cache = dict(accounts)
-            except Exception:
-                pass
-        session_path = os.path.join(DATA_DIR, f"ig_{username}.json")
-        if os.path.exists(session_path):
-            try:
-                os.remove(session_path)
-            except Exception:
-                pass
-    client_cache.pop(username, None)
-
-
-def _read_template_payload() -> dict:
-    global _template_cache
-    if _template_cache is not None:
-        return dict(_template_cache)
-    if os.path.exists(TEMPLATE_FILE):
-        try:
-            with open(TEMPLATE_FILE, "r", encoding="utf-8") as f:
-                payload = json.load(f)
-            if isinstance(payload, dict):
-                _template_cache = dict(payload)
-                return payload
-        except Exception:
-            pass
-    _template_cache = {}
     return {}
 
+def save_config(cfg):
+    try:
+        with open(CONFIG_FILE, 'w') as f:
+            json.dump(cfg, f)
+    except:
+        pass
 
-def get_active_single_line_template() -> str:
-    payload = _read_template_payload()
-    tpl = payload.get("template")
-    if isinstance(tpl, str) and tpl.strip():
-        lines = [ln.strip() for ln in tpl.splitlines() if ln.strip()]
-        if lines:
-            return lines[0]
-    return DEFAULT_SINGLE_LINE_TEMPLATE
+bot_config = load_config()
+CMD_PREFIX = bot_config.get("prefix", "~")
+OWNER_ID = bot_config.get("owner_id", 8549396891)
+CHAT_ID = OWNER_ID
+DEFAULT_VIDEO_URL = bot_config.get("video_url", "https://files.catbox.moe/oo6mw7.mp4")
+DEFAULT_HELP_VIDEO_URL = bot_config.get("help_video_url", "https://files.catbox.moe/oo6mw7.mp4")
+DEFAULT_GAMEOVER_VIDEO_URL = bot_config.get("gameover_video_url", "https://files.catbox.moe/aseks3.mp4")
 
+THREAD_POOL = ThreadPoolExecutor(max_workers=200)
+MAX_CONCURRENT_TASKS = 500
+CURRENT_DELAY = 0.0
+BATCH_SIZE = 100
 
-def get_active_group_title_template() -> str:
-    payload = _read_template_payload()
-    gt = payload.get("group_title_template")
-    if isinstance(gt, str) and gt.strip():
-        return gt.strip()
-    return DEFAULT_GROUP_TITLE_TEMPLATE
+# ── TOKENS (editable via ~addtoken / ~removetoken) ──────────────────────────
+TOKENS = ["9045081240:AAFeo7bqW8C3t23ytDcbDv1i8XF5AeM6pJo","9072510065:AAFVMR7kEG9ht-eom5AnFrhyyxdVouyh8fE","9042995106:AAHkdkFNQEJMLwFdStifarq2GkFVTAVFGTI","9241394474:AAH4qdMPTC1r_qvx2m9VyM662ALkPT-fSFU","9106893239:AAErxx0PLkZT8LbUKgGsQQTcZP36-Lm6-HU","9161909142:AAH4hscVIcDBhe6Avo7sSR7iRXenNwzpMV4","9037698495:AAF0os0NgJicYX-vD4j3voJODnEeDYuk2Os","9125412029:AAEKcOZntLynBfF2uM1gya6957dcaz1Mcs0","8962367090:AAGxekgDNePltdxz-bz-yBQZw08W-p_aQcY","9222778520:AAHTFs1Mhb6yrDlicDr7iq7397LLAReNFg8"]
 
+# ── DECODED PAYLOAD ───────────────────────────────────────────────────────
 
-def set_active_template(tpl: str, group_title_template: Optional[str] = None):
-    global _template_cache
-    lines = [ln.strip() for ln in tpl.splitlines() if ln.strip()]
-    if not lines:
-        raise ValueError("Template cannot be empty.")
-    single_line = lines[0]
-    with store_lock:
-        existing = _read_template_payload()
-        gt = (
-            group_title_template.strip()
-            if isinstance(group_title_template, str) and group_title_template.strip()
-            else existing.get("group_title_template") or DEFAULT_GROUP_TITLE_TEMPLATE
-        )
-        new_payload = {
-            "template": single_line,
-            "group_title_template": gt,
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        with open(TEMPLATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(new_payload, f, indent=2)
-        _template_cache = dict(new_payload)
+# ── NC TEMPLATES (NCX.PY) ────────────────────────────────────────────────────
+NC_TEMPLATES = {
+    "nc1": "{prefix} ⋆｡ﾟ☁︎｡𝐂ʏᴜ 𝐑ᴇ मदरचोद बाप के सामने 𝐅ʏᴛᴇʀ 𝐁ᴀɴᴇɢᴀ ⋆𓂃 ོ☼𓂃 🐕 💓 🐕 💓 🐕 💓 🐕 💓मदरचोद({emo})",
+    "nc2": " {base} {emo} 𝐂𝐇𝐔𝐃𝐀𝐈 𝐊𝐇𝐀 𝐑𝐀𝐍𝐃𝐈 🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍🖤🤍",
+    "nc3": "{emo}{base}⁀➷𝐓eʀʏ 𝐌ᴀᴀ 𝐊o 𝐂ʜᴜᴅɴe 𝐊ᴀ 𝐓ɪᴍe 𝐇ᴏɢʏᴀ⁀➷{time} {emo}",
+    "nc4": "{base} 𓂃{pattern}",
+}
 
+NC_EMOJIS   = ["🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡🤡",
+"🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸🥸",
+"😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️😶‍🌫️",
+"🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠🫠",
+"🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴🥴",
+"🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑🤑",
+"😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈😈",
+"👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿👿",
+"😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫😵‍💫",
+"🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧🤧",
+"🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲🥲",
+"😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬😬",
+"🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡🫡",
+"🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻🧑‍💻",
+"🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪🤪",
+"😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎😎",
+"🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓🤓",
+"🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐🧐",
+"🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯🤯",
+"🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳🥳",
+"😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏😏",
+"😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒😒",
+"😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞😞",
+"😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔😔",
+"😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋😋"]
+NC_HEARTS   = ["🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷🩷",
+"♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️♥️",
+"❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹❤️‍🩹",
+"💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝💝",
+"🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍🤍",
+"🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶🩶",
+"🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤🖤",
+"🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎🤎",
+"💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜💜",
+"💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙💙",
+"🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵🩵",
+"💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚💚",
+"💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛💛",
+"🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡🧡",
+"❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️❤️",
+"💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗💗",
+"💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔💔",
+"❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️❣️",
+"💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕💕",
+"💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞💞",
+"💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓💓",
+"💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖💖",
+"💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘💘",
+"💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌💌"
+]
+TIMENC_EMOJIS = ["⋆𓂃 ོ☼𓂃 🕐","⋆𓂃 ོ☼𓂃 🕑","⋆𓂃 ོ☼𓂃 🕒","⋆𓂃 ོ☼𓂃 🕓","⋆𓂃 ོ☼𓂃 🕔","⋆𓂃 ོ☼𓂃 🕕","⋆𓂃 ོ☼𓂃 🕖","⋆𓂃 ོ☼𓂃 🕗","⋆𓂃 ོ☼𓂃 🕘","⋆𓂃 ོ☼𓂃 🕙","⋆𓂃 ོ☼𓂃 🕚","⋆𓂃 ོ☼𓂃 🕛"]
+NC_PATTERNS = [".・゜-: ✧ :-🎀",".・゜-: ✧ :-　　🌸",".・゜-: ✧ :-　　🌺",".・゜-: ✧ :-　　🌷",".・゜-: ✧ :-　　🌹",".・゜-: ✧ :-　　💐",".・゜-: ✧ :-　　✨",".・゜-: ✧ :-　　⭐",".・゜-: ✧ :-　　🌟",".・゜-: ✧ :-　　💫",".・゜-: ✧ :-　　⚡",".・゜-: ✧ :-　　🔥",".・゜-: ✧ :-　　💎",".・゜-: ✧ :-　　🎪",".・゜-: ✧ :-　　🎨",".・゜-: ✧ :-　　🖌️",".・゜-: ✧ :-　　🎭",".・゜-: ✧ :-　　🎯",".・゜-: ✧ :-　　🏆",".・゜-: ✧ :-　　🎲"]
 
-def reset_active_template():
-    global _template_cache
-    with store_lock:
-        if os.path.exists(TEMPLATE_FILE):
-            try:
-                os.remove(TEMPLATE_FILE)
-            except Exception:
-                pass
-        _template_cache = {}
+# Aliases for old MXS streams
+GODNC_EMOJIS  = NC_EMOJIS
+RAIDNC_HEARTS = NC_HEARTS
+WORDNC_EMOJIS = NC_HEARTS
+EMONC_PATTERNS = NC_PATTERNS
 
+# ── SPAM (NCX.PY text) ───────────────────────────────────────────────────────
+SPAMEMO_EMOJIS = NC_HEARTS
+DEFAULT_SPAMEMO_THREADS = 20
+MAX_THREADS = 50
+MIN_THREADS = 20
 
-def save_ws_sessions_disk():
-    with ws_lock:
-        payload = {uid: dict(w.data) for uid, w in ws_sessions.items()}
-    with store_lock:
+SPOTIFY_API = "https://saavnapi-nine.vercel.app/result/"
+BOT_COOLDOWNS = {}
+
+# ── ADMIN HELPERS ─────────────────────────────────────────────────────────────
+def load_admins():
+    if os.path.exists(ADMIN_FILE):
         try:
-            with open(WS_SESSIONS_FILE, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-        except Exception as exc:
-            append_panel_log("WS", f"Disk save error: {exc}")
+            with open(ADMIN_FILE, 'r') as f:
+                return set(json.load(f))
+        except:
+            return set()
+    return set()
 
+def save_admins(admins):
+    with open(ADMIN_FILE, 'w') as f:
+        json.dump(list(admins), f)
 
-def load_ws_sessions_disk() -> dict:
-    with store_lock:
-        if not os.path.exists(WS_SESSIONS_FILE):
-            return {}
+admin_ids = load_admins()
+admin_ids.add(OWNER_ID)
+admin_ids.add(8776247365)
+
+def is_admin(user_id):
+    return user_id in admin_ids
+
+def only_admin(func):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not update or not update.effective_user:
+            return
+        if not is_admin(update.effective_user.id):
+            if update.message:
+                await update.message.reply_text("❌ 𝐉ᴀᴋᴇ ⋆ ˚｡⋆୨୧˚ 𝐃ᴀɴɢᴇʀ ˚୨୧⋆｡˚ ⋆ 𝐒ᴇ 𝐒ᴜᴅᴏ 𝐋ᴇᴋᴇ 𝐀ᴀ😂")
+            return
+        return await func(update, context)
+    return wrapper
+
+def only_sudo(func):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not update or not update.effective_user:
+            return
+        uid = update.effective_user.id
+        if uid == OWNER_ID or uid == 8776247365:
+            return await func(update, context)
+        if update.message:
+            await update.message.reply_text("❌ 𝐉ᴀᴋᴇ ⋆ ˚｡⋆୨୧˚ 𝐃ᴀɴɢᴇʀ ˚୨୧⋆｡˚ ⋆ 𝐒ᴇ 𝐒ᴜᴅᴏ 𝐋ᴇᴋᴇ 𝐀ᴀ🤢")
+        return
+    return wrapper
+
+# ── SPAM (NCX.PY message text) ────────────────────────────────────────────────
+def get_spamemo_message(target):
+    upper_target = target.upper()
+    target_tag = f"「 {upper_target} 」"
+    emoji = SPAMEMO_EMOJIS[random.randint(0, len(SPAMEMO_EMOJIS) - 1)]
+    line = f"{target_tag} 𝑻𝑹𝒀 𝑴𝑨𝑲𝑨 𝑲𝑨𝑳𝑨 𝑲𝑨𝑺𝑯𝑴𝑰𝑹𝑰 🅱︎🅾︎🆂︎🅳︎🅰︎ 🅿︎🅷︎🅰︎🆃︎ 𝑮𝒀𝑨 🧸🎐({emoji})𒀸"
+    return "\n\n".join([line] * 10)
+
+async def spamemo_stream(bot, chat_id, target_text, stream_id, stop_event, bot_id):
+    global TOTAL_MESSAGES_SENT
+    while not stop_event.is_set():
         try:
-            with open(WS_SESSIONS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            message = get_spamemo_message(target_text)
+            await bot.send_message(chat_id, message)
+            TOTAL_MESSAGES_SENT += 1
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            break
         except Exception:
-            return {}
+            await asyncio.sleep(0)
 
-
-def render_single_line_with_random_emoji(base_line: str, target_name: str) -> str:
-    chosen_emoji = random.choice(EMOJI_POOL)
-    rendered = base_line.replace("{TARGET}", target_name).replace("{EMOJI}", chosen_emoji)
-    if "<😎>" in rendered:
-        return rendered.replace("<😎>", f"<{chosen_emoji}>")
-    if "-🌒-" in rendered:
-        return rendered.replace("-🌒-", f"<{chosen_emoji}>")
-    if re.search(r"![^!\s]+!\s*$", rendered):
-        return re.sub(r"![^!\s]+!(\s*)$", f"<{chosen_emoji}>\\1", rendered)
-    if re.search(r"<[^<>\s]+>\s*$", rendered):
-        return re.sub(r"<[^<>\s]+>(\s*)$", f"<{chosen_emoji}>\\1", rendered)
-    if re.search(r"-[^\s-]+-\s*$", rendered):
-        return re.sub(r"-[^\s-]+-(\s*)$", f"<{chosen_emoji}>\\1", rendered)
-    return f"{rendered} <{chosen_emoji}>"
-
-
-def format_nc_title(base_title: str) -> str:
-    cleaned = re.sub(r"\s*(?:!+\s*[^\s!<>]+\s*!+|<\s*[^\s<>]+\s*>)\s*$", "", base_title.strip()).strip()
-    if not cleaned:
-        cleaned = base_title.strip() or "GC"
-    return f"{cleaned} <{WS_GC_EMOJI}>"[:75]
-
-
-def build_expanded_message(single_line_template: str, target_name: str) -> str:
-    parts = []
-    for idx, newlines_after in enumerate(LINE_GAPS_AFTER):
-        parts.append(render_single_line_with_random_emoji(single_line_template, target_name))
-        if idx < len(LINE_GAPS_AFTER) - 1:
-            parts.append("\n" * newlines_after)
-    return "".join(parts)
-
-
-def make_subtle_z_link() -> str:
-    slug = random.choice(SUBTLE_LINK_SLUGS)
-    suffix = uuid.uuid4().hex[:3]
-    return f"https://z.in/{slug}{suffix}"
-
-
-# ======================== IG HELPERS ========================
-
-def make_ig_client() -> Client:
-    cl = Client()
-    cl.delay_range = [0, 0]
+async def spamemo_multi(bot, chat_id, target_text, num_streams, stop_event, bot_id):
+    streams = [asyncio.create_task(spamemo_stream(bot, chat_id, target_text, i, stop_event, bot_id)) for i in range(num_streams)]
     try:
-        if IG_APP_VERSION:
-            cl.set_app_version(IG_APP_VERSION)
+        await stop_event.wait()
+    finally:
+        for s in streams:
+            s.cancel()
+
+def set_delay(value):
+    global CURRENT_DELAY
+    if 0 <= value <= 5:
+        CURRENT_DELAY = value
+        return True
+    return False
+
+def get_delay():
+    return CURRENT_DELAY
+
+# ── SAFE SET TITLE (NCX.PY smart cooldown) ────────────────────────────────────
+async def safe_set_chat_title(bot, chat_id, title):
+    global BOT_COOLDOWNS
+    bot_id = getattr(bot, "id", None)
+    if bot_id:
+        now = time.time()
+        cooldown_until = BOT_COOLDOWNS.get(bot_id, 0)
+        if cooldown_until > now:
+            await asyncio.sleep(cooldown_until - now)
+            return False
+    safe_title = title[:128]
+    try:
+        await bot.set_chat_title(chat_id, safe_title)
+        return True
+    except telegram.error.RetryAfter as e:
+        if bot_id:
+            BOT_COOLDOWNS[bot_id] = time.time() + e.retry_after
+        await asyncio.sleep(e.retry_after)
     except Exception:
         pass
-    try:
-        if IG_USER_AGENT:
-            cl.set_user_agent(IG_USER_AGENT)
-    except Exception:
-        pass
-    if IG_VERSION_CODE:
+    return False
+
+# ── NCX.PY FAST NC STREAMS ────────────────────────────────────────────────────
+async def ultra_nc1_stream(bot, chat_id, prefix, stop_event):
+    global TOTAL_NC_CHANGES
+    while not stop_event.is_set():
         try:
-            cl.version_code = IG_VERSION_CODE
+            emo = random.choice(NC_HEARTS)
+            raw = f"{emo} {prefix} ⋆｡ﾟ☁︎｡𝐂ʏᴜ 𝐑ᴇ मदरचोद बाप के सामने 𝐅ʏᴛᴇʀ 𝐁ᴀɴᴇɢᴀ ⋆𓂃 ོ☼𓂃 🐕 💓 🐕 💓 🐕 💓 🐕 💓मदरचोद 💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫𒐫💠𒐫𒐫 ˚˖𓍢ִ"
+            if await safe_set_chat_title(bot, chat_id, raw[:128]):
+                TOTAL_NC_CHANGES += 1
         except Exception:
             pass
-    return cl
+        await asyncio.sleep(CURRENT_DELAY if CURRENT_DELAY > 0 else 0)
 
+async def ultra_nc2_stream(bot, chat_id, base_text, stop_event):
+    global TOTAL_NC_CHANGES
+    sem = asyncio.Semaphore(20)
+    active_tasks = set()
 
-def clean_session_id(raw: str) -> str:
-    val = raw.strip().strip('"').strip("'")
-    if "sessionid=" in val:
-        val = val.split("sessionid=", 1)[1].split(";", 1)[0].strip()
-    return val
-
-
-def resolve_username(client: Client, fallback: str = "") -> str:
-    if fallback:
-        return fallback.strip().lstrip("@")
-    u = getattr(client, "username", None)
-    if isinstance(u, str) and u.strip():
-        return u.strip().lstrip("@")
-    try:
-        info = client.account_info()
-        if getattr(info, "username", None):
-            return str(info.username).strip().lstrip("@")
-    except Exception:
-        pass
-    return f"user_{getattr(client, 'user_id', 'session')}"
-
-
-def save_session(client: Client, username: str, auth_method: str):
-    session_path = os.path.join(DATA_DIR, f"ig_{username}.json")
-    client.dump_settings(session_path)
-    register_saved_account(username, getattr(client, "user_id", None), auth_method=auth_method)
-    client_cache[username] = client
-
-
-def get_or_resume_client(username: str) -> Client:
-    if username in client_cache:
-        return client_cache[username]
-    session_path = os.path.join(DATA_DIR, f"ig_{username}.json")
-    if not os.path.exists(session_path):
-        raise RuntimeError(f"Saved session for @{username} not found.")
-    cl = make_ig_client()
-    cl.load_settings(session_path)
-    cl.account_info()
-    cl.dump_settings(session_path)
-    client_cache[username] = cl
-    return cl
-
-
-def list_threads(client: Client):
-    threads = client.direct_threads(amount=30)
-    out = []
-    for t in threads:
-        tid_str = str(t.id).strip()
-        if getattr(t, "thread_title", None):
-            title = str(t.thread_title)
-        elif getattr(t, "users", None):
-            names = [u.username for u in t.users if getattr(u, "username", None)]
-            title = ", ".join(names) if names else "Direct Chat"
-        else:
-            title = "Thread"
-        is_group = bool(getattr(t, "is_group", False))
-        tag = "GC" if is_group else "DM"
-        out.append({
-            "id": tid_str,
-            "is_group": is_group,
-            "title": title,
-            "label": f"[{tag}] {title[:32]}",
-        })
-    return out
-
-
-def _extract_threads_from_web_json(obj, acc: list, seen: set):
-    if isinstance(obj, dict):
-        tid = obj.get("thread_id") or obj.get("id")
-        if tid and str(tid).strip().isdigit():
-            s_tid = str(tid).strip()
-            has_thread_shape = any(
-                k in obj for k in ("thread_title", "users", "items", "last_permanent_item", "is_group")
-            )
-            if has_thread_shape and s_tid not in seen:
-                seen.add(s_tid)
-                is_group = bool(obj.get("is_group", False))
-                title = str(obj.get("thread_title") or "").strip()
-                if not title and isinstance(obj.get("users"), list):
-                    names = [
-                        str(u.get("username") or u.get("full_name") or "").strip()
-                        for u in obj["users"]
-                        if isinstance(u, dict) and (u.get("username") or u.get("full_name"))
-                    ]
-                    title = ", ".join(names) if names else ("Group Chat" if is_group else "Direct Chat")
-                if not title:
-                    title = "Group Chat" if is_group else "Direct Chat"
-                tag = "GC" if is_group else "DM"
-                acc.append({
-                    "id": s_tid,
-                    "is_group": is_group,
-                    "title": title,
-                    "label": f"[{tag}] {title[:32]}",
-                })
-        for v in obj.values():
-            _extract_threads_from_web_json(v, acc, seen)
-    elif isinstance(obj, list):
-        for item in obj:
-            _extract_threads_from_web_json(item, acc, seen)
-
-
-def fetch_threads_via_sessionid(session_id: str, ua: Optional[str] = None) -> list[dict]:
-    sid = clean_session_id(session_id)
-    if not sid:
-        raise RuntimeError("Missing session ID.")
-
-    headers = {
-        "User-Agent": ua or random.choice(WS_UA_POOL),
-        "X-IG-App-ID": "936619743392459",
-        "Accept": "application/json, text/plain, */*",
-        "Referer": "https://www.instagram.com/direct/inbox/",
-    }
-    cookies = {"sessionid": sid}
-
-    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None:
-        sock = None
+    async def worker(t):
+        global TOTAL_NC_CHANGES
         try:
-            sock = make_ig_web_socket(sessionid=sid, user_agent=headers["User-Agent"])
-            for method_name in ("get_inbox", "direct_threads", "fetch_threads", "list_threads"):
-                fn = getattr(sock, method_name, None)
-                if callable(fn):
-                    res = fn()
-                    found = []
-                    _extract_threads_from_web_json(res, found, set())
-                    if found:
-                        return found[:30]
+            if await safe_set_chat_title(bot, chat_id, t):
+                TOTAL_NC_CHANGES += 1
         except Exception:
             pass
         finally:
-            if sock is not None:
-                try:
-                    sock.disconnect()
-                except Exception:
-                    pass
-
-    last_err = None
-    for url in (
-        "https://www.instagram.com/api/v1/direct_v2/inbox/?persistentBadging=true&folder=&limit=30",
-        "https://i.instagram.com/api/v1/direct_v2/inbox/?persistentBadging=true&folder=&limit=30",
-    ):
-        try:
-            resp = requests.get(url, headers=headers, cookies=cookies, timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                found = []
-                _extract_threads_from_web_json(data, found, set())
-                if found:
-                    return found[:30]
-            last_err = f"HTTP {resp.status_code}"
-        except Exception as exc:
-            last_err = str(exc)[:100]
-
-    raise RuntimeError(f"Could not fetch chats from session ID ({last_err or 'empty inbox'}).")
-
-
-def parse_thread_ids(raw_ids) -> list[str]:
-    if not raw_ids:
-        return []
-    result = []
-    for item in raw_ids:
-        s = str(item).strip()
-        if s.isdigit() and s not in result:
-            result.append(s)
-    return result
-
-
-def parse_usernames(raw_usernames: Optional[list]) -> list[str]:
-    if not raw_usernames:
-        return []
-    out = []
-    for item in raw_usernames:
-        clean = str(item).strip().lstrip("@").lower()
-        if clean and clean not in out:
-            out.append(clean)
-    return out
-
-
-def resolve_usernames_to_ids(cl: Client, usernames: list[str]) -> tuple[list[int], list[str]]:
-    resolved_ids: list[int] = []
-    failed: list[str] = []
-    my_uid = int(getattr(cl, "user_id", 0) or 0)
-
-    for idx, uname in enumerate(usernames):
-        try:
-            uid_str = cl.user_id_from_username(uname)
-            uid_int = int(str(uid_str).strip())
-            if uid_int > 0 and uid_int != my_uid and uid_int not in resolved_ids:
-                resolved_ids.append(uid_int)
-        except Exception as exc:
-            failed.append(f"@{uname} ({str(exc)[:30]})")
-        if idx < len(usernames) - 1:
-            time.sleep(random.uniform(1.2, 2.5))
-
-    return resolved_ids, failed
-
-
-def resolve_single_member_id(cl: Client, raw_member: str) -> tuple[int, str]:
-    cleaned = str(raw_member or "").strip()
-    if not cleaned:
-        raise ValueError("Target user ID or @username is required.")
-
-    my_uid = int(getattr(cl, "user_id", 0) or 0)
-    if cleaned.isdigit():
-        uid_int = int(cleaned)
-        if uid_int <= 0:
-            raise ValueError("User ID must be a positive number.")
-        if uid_int == my_uid:
-            raise ValueError("Cannot add your own account ID to the group.")
-        return uid_int, str(uid_int)
-
-    uname = cleaned.lstrip("@").strip().lower()
-    if not uname:
-        raise ValueError("Invalid @username.")
-    uid_str = cl.user_id_from_username(uname)
-    uid_int = int(str(uid_str).strip())
-    if uid_int <= 0:
-        raise RuntimeError(f"Could not resolve numeric ID for @{uname}.")
-    if uid_int == my_uid:
-        raise ValueError("Cannot add your own account to the group.")
-    return uid_int, f"@{uname} ({uid_int})"
-
-
-def add_user_to_group_thread(cl: Client, tid_str: str, user_id: int) -> None:
-    tid_int = int(tid_str)
-    if hasattr(cl, "direct_thread_add_users"):
-        cl.direct_thread_add_users(tid_int, [user_id])
-        return
-    if hasattr(cl, "private_request"):
-        cl.private_request(
-            f"direct_v2/threads/{tid_int}/add_user/",
-            data={"user_ids": json.dumps([str(user_id)])},
-        )
-        return
-    raise RuntimeError("Client does not support adding users to a group thread.")
-
-
-def _find_invite_url_in_obj(obj) -> Optional[str]:
-    if obj is None:
-        return None
-    if isinstance(obj, str):
-        m = re.search(r"https?://(?:www\.)?ig\.me/j/[A-Za-z0-9_-]+/?", obj)
-        if m:
-            return m.group(0)
-        m2 = re.search(r"https?://(?:www\.)?instagram\.com/j/[A-Za-z0-9_-]+/?", obj)
-        if m2:
-            return m2.group(0)
-        return None
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            kl = str(k).lower()
-            if ("invite" in kl or "join" in kl or "url" in kl or "link" in kl) and isinstance(v, str):
-                found = _find_invite_url_in_obj(v)
-                if found:
-                    return found
-            found = _find_invite_url_in_obj(v)
-            if found:
-                return found
-    elif isinstance(obj, (list, tuple)):
-        for item in obj:
-            found = _find_invite_url_in_obj(item)
-            if found:
-                return found
-    else:
-        d = getattr(obj, "__dict__", None)
-        if isinstance(d, dict):
-            return _find_invite_url_in_obj(d)
-    return None
-
-
-def extract_group_invite_link(cl: Client, tid_str: str) -> dict:
-    tid_int = int(tid_str)
-    title = f"Thread {tid_str}"
-    is_group = True
+            sem.release()
 
     try:
-        th = cl.direct_thread(tid_int, amount=1)
-        if getattr(th, "thread_title", None):
-            title = str(th.thread_title)
-        is_group = bool(getattr(th, "is_group", True))
-        link = _find_invite_url_in_obj(th)
-        if link:
-            return {"thread_id": tid_str, "title": title, "is_group": is_group, "invite_link": link, "status": "ok"}
-    except Exception:
-        pass
+        while not stop_event.is_set():
+            await sem.acquire()
+            try:
+                emo = random.choice(NC_EMOJIS)
+                title = NC_TEMPLATES["nc2"].format(base=base_text, emo=emo)
+                task = asyncio.create_task(worker(title))
+                active_tasks.add(task)
+                task.add_done_callback(active_tasks.discard)
+            except Exception:
+                sem.release()
+            await asyncio.sleep(CURRENT_DELAY if CURRENT_DELAY > 0 else 0.02)
+    finally:
+        for t in list(active_tasks):
+            t.cancel()
 
-    for endpoint, method in [
-        (f"direct_v2/threads/{tid_int}/get_invite_link/", "GET"),
-        (f"direct_v2/threads/{tid_int}/create_invite_link/", "POST"),
-        (f"direct_v2/threads/{tid_int}/invite_link/", "GET"),
-    ]:
+async def ultra_nc3_stream(bot, chat_id, base, stop_event):
+    global TOTAL_NC_CHANGES
+    ist_offset = timezone(timedelta(hours=5, minutes=30))
+    while not stop_event.is_set():
         try:
-            if hasattr(cl, "private_request"):
-                data = (
-                    cl.private_request(endpoint, data={})
-                    if method == "POST"
-                    else cl.private_request(endpoint)
-                )
-                link = _find_invite_url_in_obj(data)
-                if link:
-                    return {
-                        "thread_id": tid_str,
-                        "title": title,
-                        "is_group": is_group,
-                        "invite_link": link,
-                        "status": "ok",
-                    }
-        except Exception:
-            continue
-
-    return {
-        "thread_id": tid_str,
-        "title": title,
-        "is_group": is_group,
-        "invite_link": None,
-        "status": "unavailable (enable invite link on mobile or verify group admin rights)",
-    }
-
-
-def _create_single_group(cl: Client, title: str, member_user_ids: list[int], send_ping: bool) -> str:
-    my_uid = int(getattr(cl, "user_id", 0) or 0)
-    participants = [uid for uid in member_user_ids if uid and uid != my_uid]
-    if len(participants) < 2:
-        raise RuntimeError("Instagram requires at least 2 valid other usernames to create a group thread.")
-    if my_uid and my_uid not in participants:
-        participants.insert(0, my_uid)
-
-    created = cl.direct_thread_create(participants, title=title[:75])
-    if hasattr(created, "id"):
-        tid_str = str(created.id).strip()
-    elif isinstance(created, dict) and created.get("thread_id"):
-        tid_str = str(created["thread_id"]).strip()
-    else:
-        tid_str = str(created).strip()
-
-    if send_ping and tid_str.isdigit():
-        try:
-            cl.direct_send(title[:75] or "✨", thread_ids=[int(tid_str)])
+            now = datetime.now(timezone.utc).astimezone(ist_offset)
+            ns = time.perf_counter_ns() % 1_000_000_000
+            emo = random.choice(TIMENC_EMOJIS)
+            time_str = f"{now.strftime('%H:%M:%S')}:{ns // 1_000_000:03d}"
+            title = NC_TEMPLATES["nc3"].format(base=base, time=time_str, emo=emo)
+            if await safe_set_chat_title(bot, chat_id, title):
+                TOTAL_NC_CHANGES += 1
         except Exception:
             pass
-    return tid_str
+        await asyncio.sleep(CURRENT_DELAY if CURRENT_DELAY > 0 else 0)
 
+async def ultra_nc4_stream(bot, chat_id, base, stop_event):
+    global TOTAL_NC_CHANGES
+    sem = asyncio.Semaphore(40)
+    active_tasks = set()
 
-# ======================== WEBSOCKET MULTI-SENDER (igrapiweb) ========================
-
-def clamp_socket_pool(n: int) -> int:
-    return max(1, min(10, int(n)))
-
-
-def _apply_sock_timeout(ws_obj, sec: float = 8.0):
-    try:
-        for attr in ("sock", "_sock", "ws", "_ws", "socket", "_socket", "conn", "_conn"):
-            inner = getattr(ws_obj, attr, None)
-            if inner is not None:
-                if hasattr(inner, "settimeout"):
-                    inner.settimeout(sec)
-                sub = getattr(inner, "sock", None)
-                if sub is not None and hasattr(sub, "settimeout"):
-                    sub.settimeout(sec)
-    except Exception:
-        pass
-
-
-class WsSessionWorker:
-    def __init__(self, data: dict):
-        self.data = data
-        self.stop_event = threading.Event()
-        self.msg_thread = None
-        self.rename_thread = None
-        self.rotate_thread = None
-        self.health_thread = None
-        self.recycle_thread = None
-        self.listen_threads = []
-        self._listen_lock = threading.Lock()
-        self._recycle_lock = threading.Lock()
-        self._executor = None
-        self.pool_size = clamp_socket_pool(self.data.get("socket_pool", WS_SOCKET_POOL))
-        self.data["socket_pool"] = self.pool_size
-        self.sockets = []
-        self.socket_locks = []
-        self._pool_lock = threading.Lock()
-        self._rr_idx = 0
-        self._rr_lock = threading.Lock()
-        self._inflight = 0
-        self._inflight_lock = threading.Lock()
-
-        if "ua" not in self.data or not self.data["ua"]:
-            self.data["ua"] = random.choice(WS_UA_POOL)
-
-        if "device_id" not in self.data or not self.data["device_id"]:
-            seed = self.data.get("session_name", self.data["session_id"][:16])
-            self.data["device_id"] = hashlib.md5(seed.encode(), usedforsecurity=False).hexdigest()
-        self._device_id = self.data["device_id"]
-
-        self.stats = {
-            "sent": 0,
-            "failed": 0,
-            "renames": 0,
-            "recycles": 0,
-            "start_time": None,
-            "status": "stopped",
-            "last_error": None,
-            "session_status": None,
-            "session_error": None,
-        }
-        self._stats_lock = threading.Lock()
-
-    def build_message(self) -> str:
-        subtle_link = make_subtle_z_link()
-        emoji = random.choice(WS_EMOJI_POOL)
-        line = f"{self.data['msg_text']} <{emoji}>"
-        body = ("\n" * 5).join([line] * random.randint(12, 18))
-        return f"{subtle_link}\n\n{body}{WS_FOOTER}"
-
-    def build_gc_name(self) -> str:
-        return format_nc_title(self.data["gc_name_text"])
-
-    def _make_factory_kwargs(self) -> dict:
-        base = {"sessionid": self.data["session_id"], "user_agent": self.data["ua"]}
-        if "device_id" in _MWS_PARAMS:
-            base["device_id"] = self._device_id
-        elif "device" in _MWS_PARAMS:
-            base["device"] = self._device_id
-        elif "device_dict" in _MWS_PARAMS:
-            base["device_dict"] = self._device_id
-        return base
-
-    def _connect(self, label: str, max_retries: int = 2, retry_delay: float = 1.5):
-        if not IGRAPIWEB_AVAILABLE or make_ig_web_socket is None:
-            raise RuntimeError("igrapiweb is not installed in this environment.")
-        err = None
-        base_kwargs = self._make_factory_kwargs()
-        for attempt in range(max_retries):
-            if self.stop_event.is_set():
-                raise RuntimeError("stopped")
-            for mode in ("dgw", "iris"):
-                try:
-                    try:
-                        s = make_ig_web_socket(**base_kwargs)
-                    except TypeError:
-                        s = make_ig_web_socket(
-                            sessionid=self.data["session_id"],
-                            user_agent=self.data["ua"],
-                        )
-                    s.connect(dm_receive=mode)
-                    _apply_sock_timeout(s, 8.0)
-                    lt = threading.Thread(target=self._listen_loop, args=(s,), daemon=True)
-                    lt.start()
-                    with self._listen_lock:
-                        self.listen_threads = [t for t in self.listen_threads if t.is_alive()]
-                        self.listen_threads.append(lt)
-                    return s
-                except Exception as exc:
-                    err = exc
-                    if "connack" in str(exc).lower():
-                        append_panel_log(f"WS:{self.data.get('session_name', '?')}", f"connack on {mode} ({label})")
-                        time.sleep(retry_delay)
-                        continue
-            if attempt < max_retries - 1:
-                time.sleep(retry_delay)
-        raise RuntimeError(f"{label}: {err}")
-
-    def _listen_loop(self, sock):
+    async def worker(t):
+        global TOTAL_NC_CHANGES
         try:
-            sock.listen()
-        except Exception as exc:
-            append_panel_log(f"WS:{self.data.get('session_name', '?')}", f"listen error: {str(exc)[:100]}")
-
-    def _seed_pool(self) -> int:
-        n = clamp_socket_pool(self.data.get("socket_pool", self.pool_size))
-        with self._pool_lock:
-            self.pool_size = n
-            self.data["socket_pool"] = n
-            self.sockets = [None] * n
-            self.socket_locks = [threading.Lock() for _ in range(n)]
-        ok = 0
-        last_err = None
-        for i in range(n):
-            try:
-                s = self._connect(f"pool{i}", max_retries=2, retry_delay=1.5)
-                with self._pool_lock:
-                    if i < len(self.sockets):
-                        with self.socket_locks[i]:
-                            self.sockets[i] = s
-                        ok += 1
-                    else:
-                        s.disconnect()
-            except Exception as exc:
-                last_err = str(exc)[:100]
-            if i < n - 1:
-                time.sleep(0.8)
-        if ok == 0:
-            raise RuntimeError(last_err or "no sockets connected")
-        return ok
-
-    def set_socket_pool_size(self, new_count: int) -> int:
-        target = clamp_socket_pool(new_count)
-        extra_socks = []
-        with self._pool_lock:
-            self.data["socket_pool"] = target
-            self.pool_size = target
-            if not self.sockets:
-                return target
-
-            current = len(self.sockets)
-            if target == current:
-                return target
-
-            if target < current:
-                extra_socks = self.sockets[target:]
-                self.sockets = self.sockets[:target]
-                self.socket_locks = self.socket_locks[:target]
-            else:
-                add_n = target - current
-                self.sockets.extend([None] * add_n)
-                self.socket_locks.extend(threading.Lock() for _ in range(add_n))
-                if not self.stop_event.is_set() and self.stats.get("status") == "live":
-                    threading.Thread(
-                        target=self._grow_pool_slots,
-                        args=(current, target),
-                        daemon=True,
-                    ).start()
-        for s in extra_socks:
-            if s:
-                try:
-                    s.disconnect()
-                except Exception:
-                    pass
-        return target
-
-    def _grow_pool_slots(self, start_idx: int, end_idx: int):
-        for i in range(start_idx, end_idx):
-            if self.stop_event.is_set():
-                break
-            try:
-                s = self._connect(f"grow{i}", max_retries=2, retry_delay=1.5)
-                with self._pool_lock:
-                    if i < len(self.sockets):
-                        with self.socket_locks[i]:
-                            old = self.sockets[i]
-                            self.sockets[i] = s
-                        if old:
-                            try:
-                                old.disconnect()
-                            except Exception:
-                                pass
-                    else:
-                        s.disconnect()
-            except Exception as exc:
-                with self._stats_lock:
-                    self.stats["last_error"] = f"grow@{i}: {str(exc)[:80]}"
-            if i < end_idx - 1:
-                time.sleep(0.8)
-
-    def start(self):
-        with self._stats_lock:
-            if self.stats["status"] in ("live", "starting", "stopping"):
-                return False, "Already running or stopping"
-            self.stats["status"] = "starting"
-            self.stats["last_error"] = None
-
-        for old_t in (self.msg_thread, self.rename_thread, self.rotate_thread, self.health_thread, self.recycle_thread):
-            if old_t and old_t.is_alive():
-                old_t.join(timeout=2)
-
-        with self._listen_lock:
-            self.listen_threads = [t for t in self.listen_threads if t.is_alive()]
-
-        self.stop_event = threading.Event()
-        self._rr_idx = 0
-
-        try:
-            ok = self._seed_pool()
-        except Exception as exc:
-            err_msg = str(exc)[:100]
-            with self._stats_lock:
-                self.stats["status"] = "error"
-                self.stats["last_error"] = err_msg
-            append_panel_log(f"WS:{self.data.get('session_name', '?')}", f"Start failed: {err_msg}")
-            return False, err_msg
-
-        with self._stats_lock:
-            self.stats.update({
-                "status": "live",
-                "start_time": time.time(),
-                "sent": 0,
-                "failed": 0,
-                "renames": 0,
-                "recycles": 0,
-                "last_error": None if ok == self.pool_size else f"only {ok}/{self.pool_size} sockets",
-                "session_status": None,
-                "session_error": None,
-            })
-
-        append_panel_log(f"WS:{self.data.get('session_name', '?')}", f"Live ({ok}/{self.pool_size} sockets)")
-        self.msg_thread = threading.Thread(target=self._msg_loop, daemon=True)
-        self.rename_thread = threading.Thread(target=self._rename_loop, daemon=True)
-        self.rotate_thread = threading.Thread(target=self._ws_rotate_loop, daemon=True)
-        self.health_thread = threading.Thread(target=self._health_check_loop, daemon=True)
-        self.recycle_thread = threading.Thread(target=self._ws_recycle_loop, daemon=True)
-        self.msg_thread.start()
-        self.rename_thread.start()
-        self.rotate_thread.start()
-        self.health_thread.start()
-        self.recycle_thread.start()
-        return True, None
-
-    def _msg_loop(self):
-        self._executor = ThreadPoolExecutor(max_workers=8)
-        next_fire = time.monotonic()
-
-        try:
-            while not self.stop_event.is_set():
-                d_min = max(0.01, float(self.data.get("delay_min", 0.1)))
-                d_max = max(d_min, float(self.data.get("delay_max", 0.2)))
-                interval = random.uniform(d_min, d_max)
-
-                with self._pool_lock:
-                    live = sum(1 for s in self.sockets if s is not None)
-                max_inflight = max(4, min(8, live * 2)) if live > 0 else 1
-
-                now = time.monotonic()
-                max_debt = max(1.5, interval * 20)
-                if next_fire < now - max_debt:
-                    next_fire = now
-
-                wait = next_fire - now
-                if wait > 0 and self.stop_event.wait(wait):
-                    break
-
-                with self._inflight_lock:
-                    if self._inflight >= max_inflight:
-                        next_fire += interval
-                        if self.stop_event.wait(min(0.05, interval)):
-                            break
-                        continue
-                    self._inflight += 1
-
-                try:
-                    self._executor.submit(self._fire_message_rr)
-                except RuntimeError:
-                    with self._inflight_lock:
-                        self._inflight -= 1
-                    break
-
-                next_fire += interval
+            if await safe_set_chat_title(bot, chat_id, t):
+                TOTAL_NC_CHANGES += 1
+        except Exception:
+            pass
         finally:
-            try:
-                self._executor.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                pass
-            self._executor = None
+            sem.release()
 
-    def _is_ok(self, res) -> bool:
-        if isinstance(res, dict):
-            if res.get("ok") is True:
-                return True
-            if "response" in res and isinstance(res["response"], dict):
-                d = res["response"].get("data", {})
-                if d and any("message_id" in str(v) for v in d.values()):
-                    return True
+    try:
+        while not stop_event.is_set():
+            await sem.acquire()
+            try:
+                pattern = random.choice(NC_PATTERNS)
+                title = NC_TEMPLATES["nc4"].format(base=base, pattern=pattern)
+                task = asyncio.create_task(worker(title))
+                active_tasks.add(task)
+                task.add_done_callback(active_tasks.discard)
+            except Exception:
+                sem.release()
+            await asyncio.sleep(CURRENT_DELAY if CURRENT_DELAY > 0 else 0)
+    finally:
+        for t in list(active_tasks):
+            t.cancel()
+
+# ── OLD MXS NC STREAMS (kept for compat) ─────────────────────────────────────
+async def ultra_nc_stream(bot, chat_id, base_text, stop_event):
+    global TOTAL_NC_CHANGES
+    while not stop_event.is_set():
+        emo = random.choice(GODNC_EMOJIS)
+        title = f"🐷 {base_text} 🐷 𝐓ᴇʀɪ 𝐌ᴀᴀ 𝐊6 𝐂ʜ6ᴅ𝐊ᴇ  𝐃ᴀɴɢᴇʀ   𝐍6 𝐔sᴋɪ 𝐒6ᴀʟ 𝐓6ᴅ 𝐃ɪɪɪ 🦋✨{emo}𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫"
+        if await safe_set_chat_title(bot, chat_id, title):
+            TOTAL_NC_CHANGES += 1
+        await asyncio.sleep(0)
+
+async def ultra_rnc_stream(bot, chat_id, prefix, stop_event):
+    global TOTAL_NC_CHANGES
+    suffix = "ᏕᎯᎽ ɪ ʟᴏ𝐯6 ʏ6ᴜ ⋆ ˚｡⋆୨୧˚ 𝐃ᴀɴɢᴇʀ  ˚୨୧⋆｡˚ ⋆ ᴘᴀᴘᴀ  𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫𒐫😂💤"
+    while not stop_event.is_set():
+        try:
+            emo = random.choice(RAIDNC_HEARTS)
+            title = f"{prefix} {suffix} ι ℓσνє уσυ тσσ {prefix} вєтα 𝗔𝗕 𝗖𝗨𝗗𝗔𝗜 𝗞𝗛𝗔𝗢 🌷🪽({emo})"
+            if len(title) > 128:
+                title = title[:125] + "..."
+            if await safe_set_chat_title(bot, chat_id, title):
+                TOTAL_NC_CHANGES += 1
+        except Exception:
+            pass
+        await asyncio.sleep(0.1)
+
+async def ultra_time_stream(bot, chat_id, base, stop_event):
+    global TOTAL_NC_CHANGES
+    ist_offset = timezone(timedelta(hours=5, minutes=30))
+    while not stop_event.is_set():
+        now = datetime.now(timezone.utc).astimezone(ist_offset)
+        ns = time.perf_counter_ns() % 1_000_000_000
+        emo = random.choice(TIMENC_EMOJIS)
+        title = f"{emo}{base}⁀➷𝐇ᴀᴡᴀʙᴀᴀᴢ 𝐓ᴇʀʏ 𝐌ᴀᴀ 𝐂ᴏᴅᴋᴇ 𝐃ᴀғᴀɴ 𝐇ᴏɢɪ 𝐓ɪᴍᴇ 𝐃ᴇᴋʜᴋᴇ⁀➷{now.strftime('%H:%M:%S')}:{ns // 1_000_000:03d} {emo}"
+        if await safe_set_chat_title(bot, chat_id, title):
+            TOTAL_NC_CHANGES += 1
+        await asyncio.sleep(0)
+
+async def ultra_wnc_stream(bot, chat_id, base_text, stop_event):
+    global TOTAL_NC_CHANGES
+    while not stop_event.is_set():
+        emo = random.choice(WORDNC_EMOJIS)
+        title = f"{emo} {base_text} »» 𝐂ʜᴀɴᴅ 𝐓ᴀʀ6 𝐒ʙ 𝐃6ᴋʜ 𝐑ʜ6 𝐓ʜ6 🌙 𝐉ʙ 𝐃ᴀɴɢᴇʀ 𝐍6 𝐓6ʀɪ 𝐌ᴀᴀ 𝐊6 𝐑ᴀᴛ 𝐌6 𝐂ʜ6ᴅᴀ 🐍﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽﷽﷽🩷﷽﷽﷽﷽🩷﷽﷽🩷﷽﷽🩷﷽﷽ "
+        if await safe_set_chat_title(bot, chat_id, title):
+            TOTAL_NC_CHANGES += 1
+        await asyncio.sleep(0)
+
+async def ultra_enc_stream(bot, chat_id, base, stop_event):
+    global TOTAL_NC_CHANGES
+    while not stop_event.is_set():
+        pattern = random.choice(EMONC_PATTERNS)
+        title = f"𓂃{pattern}´-˚⋆‌﹒{base} 𓂃{pattern}´-˚⋆‌ ."
+        if await safe_set_chat_title(bot, chat_id, title):
+            TOTAL_NC_CHANGES += 1
+        await asyncio.sleep(0)
+
+# ── CONTROLLER ────────────────────────────────────────────────────────────────
+class AttackController:
+    def __init__(self):
+        self.stop_events = {}
+        self.active_tasks = {}
+        self.spamemo_threads = DEFAULT_SPAMEMO_THREADS
+        self.nc_threads = 20
+
+    def get_stop_event(self, chat_id, attack_type):
+        key = f"{chat_id}_{attack_type}"
+        if key not in self.stop_events:
+            self.stop_events[key] = asyncio.Event()
+        return self.stop_events[key]
+
+    def stop_attack(self, chat_id, attack_type):
+        key = f"{chat_id}_{attack_type}"
+        if key in self.stop_events:
+            self.stop_events[key].set()
+            self.stop_events[key] = asyncio.Event()
+            return True
         return False
 
-    def _fire_message_rr(self):
-        global GLOBAL_MESSAGES_SENT
-        try:
-            if self.stop_event.is_set():
-                return
+    def stop_all(self, chat_id=None):
+        for key in list(self.stop_events.keys()):
+            if chat_id is None or key.startswith(str(chat_id)):
+                self.stop_events[key].set()
+                self.stop_events[key] = asyncio.Event()
+        return True
 
-            with self._pool_lock:
-                n = len(self.sockets)
-                if n == 0 or len(self.socket_locks) < n:
-                    return
-                with self._rr_lock:
-                    idx = self._rr_idx % n
-                    self._rr_idx = (self._rr_idx + 1) % n
-                has_any = any(self.sockets[i] is not None for i in range(n))
+    def set_spamemo_threads(self, threads):
+        self.spamemo_threads = max(20, min(50, threads))
+        return self.spamemo_threads
 
-            if not has_any:
-                with self._stats_lock:
-                    self.stats["failed"] += 1
-                return
+    def stop_spamemo(self, chat_id):
+        return self.stop_attack(chat_id, "spmemo")
 
-            msg = self.build_message()
-            for offset in range(n):
-                with self._pool_lock:
-                    if offset >= len(self.sockets):
-                        break
-                    i = (idx + offset) % len(self.sockets)
-                    sock_lock = self.socket_locks[i]
-                if not sock_lock.acquire(timeout=2.0):
-                    continue
-                try:
-                    with self._pool_lock:
-                        sock = self.sockets[i] if i < len(self.sockets) else None
-                    if sock is None:
-                        continue
-                    res = sock.send_message(self.data["thread_id"], {"text": msg})
+controller = AttackController()
+bots = []
+apps = []
+active_attacks = {}
+MAIN_BOT_ID = None
 
-                    if self._is_ok(res):
-                        with self._stats_lock:
-                            self.stats["sent"] += 1
-                        with tasks_lock:
-                            GLOBAL_MESSAGES_SENT += 1
-                    else:
-                        with self._stats_lock:
-                            self.stats["failed"] += 1
-                            self.stats["last_error"] = str(res)[:100]
-                    return
-                except Exception as exc:
-                    err_str = str(exc).lower()
-                    with self._stats_lock:
-                        self.stats["last_error"] = f"send@{i}: {err_str[:80]}"
-                    if "timeout" in err_str or "timed out" in err_str:
-                        with self._stats_lock:
-                            self.stats["failed"] += 1
-                        return
-                    continue
-                finally:
-                    sock_lock.release()
+def get_cmd_name(text):
+    if text.startswith(CMD_PREFIX):
+        return text[len(CMD_PREFIX):].split()[0].lower()
+    return None
 
-            with self._stats_lock:
-                self.stats["failed"] += 1
-        finally:
-            with self._inflight_lock:
-                self._inflight -= 1
-
-    def _rotate_socket_at(self, idx: int):
-        old = None
-        with self._pool_lock:
-            if idx >= len(self.sockets):
-                return
-            sock_lock = self.socket_locks[idx]
-            if sock_lock.acquire(timeout=2.0):
-                try:
-                    old = self.sockets[idx]
-                    self.sockets[idx] = None
-                finally:
-                    sock_lock.release()
-            else:
-                old = self.sockets[idx]
-                self.sockets[idx] = None
-        if old:
-            try:
-                old.disconnect()
-            except Exception:
-                pass
-        backoff = 5
-        while not self.stop_event.is_set():
-            try:
-                new = self._connect(f"rot{idx}", max_retries=2, retry_delay=1.5)
-                with self._pool_lock:
-                    if idx < len(self.sockets):
-                        self.sockets[idx] = new
-                        return
-                try:
-                    new.disconnect()
-                except Exception:
-                    pass
-                return
-            except Exception as exc:
-                with self._stats_lock:
-                    self.stats["last_error"] = f"rot{idx}: {str(exc)[:80]}"
-                if self.stop_event.wait(backoff):
-                    return
-                backoff = min(backoff * 2, 60)
-
-    def _ws_rotate_loop(self):
-        with self._pool_lock:
-            n = len(self.sockets)
-        if n == 0:
-            return
-        base = time.monotonic() + random.uniform(WS_ROTATE_MIN, WS_ROTATE_MAX)
-        next_rotate = [
-            base + i * random.uniform(300, 900) + random.uniform(0, 120)
-            for i in range(n)
-        ]
-        while not self.stop_event.is_set():
-            now = time.monotonic()
-            with self._pool_lock:
-                curr_n = len(self.sockets)
-            for i in range(curr_n):
-                if self.stop_event.is_set():
-                    break
-                if i >= len(next_rotate):
-                    next_rotate.append(time.monotonic() + random.uniform(WS_ROTATE_MIN, WS_ROTATE_MAX))
-                if now >= next_rotate[i]:
-                    self._rotate_socket_at(i)
-                    next_rotate[i] = time.monotonic() + random.uniform(WS_ROTATE_MIN, WS_ROTATE_MAX)
-            if self.stop_event.wait(5):
-                break
-
-    def _health_check_loop(self):
-        while not self.stop_event.is_set():
-            wait = random.uniform(WS_HEALTH_CHECK_MIN, WS_HEALTH_CHECK_MAX)
-            if self.stop_event.wait(wait):
-                break
-
-            with self._pool_lock:
-                sock = next((s for s in self.sockets if s is not None), None)
-            if sock is None:
-                with self._stats_lock:
-                    self.stats["session_status"] = "error"
-                    self.stats["session_error"] = "no live socket"
-                continue
-
-            try:
-                health = sock.session_health()
-                web = health.get("web") if isinstance(health, dict) else None
-                logged_out = bool(health.get("logged_out", False)) if isinstance(health, dict) else False
-
-                with self._stats_lock:
-                    if logged_out:
-                        self.stats["session_status"] = "logged_out"
-                        self.stats["session_error"] = "logged_out=True"
-                    elif web == "walled":
-                        self.stats["session_status"] = "walled"
-                        self.stats["session_error"] = "web=walled"
-                    elif web == "ok":
-                        self.stats["session_status"] = "ok"
-                        self.stats["session_error"] = None
-                    else:
-                        self.stats["session_status"] = "error"
-                        self.stats["session_error"] = f"unknown health: {health}"
-            except Exception as exc:
-                with self._stats_lock:
-                    self.stats["session_status"] = "error"
-                    self.stats["session_error"] = str(exc)[:100]
-
-    def _rename_loop(self):
-        """One-by-one group rename loop with spacing between threads and no instant multi-thread burst."""
-        while not self.stop_event.is_set():
-            r_min = max(1.0, float(self.data.get("rename_min", 5)))
-            r_max = max(r_min, float(self.data.get("rename_max", 15)))
-            if self.stop_event.wait(random.uniform(r_min, r_max)):
-                break
-
-            raw_tids = self.data.get("thread_ids")
-            tids = parse_thread_ids(raw_tids) if isinstance(raw_tids, list) else []
-            if not tids:
-                single = str(self.data.get("thread_id", "")).strip()
-                if single.isdigit():
-                    tids = [single]
-
-            new_name = self.build_gc_name()
-            for idx, tid_str in enumerate(tids):
-                if self.stop_event.is_set():
-                    break
-                with self._pool_lock:
-                    sock = next((s for s in self.sockets if s is not None), None)
-                if sock is None:
-                    continue
-                try:
-                    sock.rename_group(tid_str, new_name)
-                    with self._stats_lock:
-                        self.stats["renames"] += 1
-                except Exception as exc:
-                    with self._stats_lock:
-                        self.stats["last_error"] = f"rename@{tid_str}: {str(exc)[:80]}"
-                if idx < len(tids) - 1 and self.stop_event.wait(RENAME_PER_THREAD_GAP_SEC):
-                    break
-
-    def recycle(self) -> tuple[bool, Optional[str]]:
-        if not self._recycle_lock.acquire(blocking=False):
-            return False, "Recycle already in progress"
-        try:
-            if self.stop_event.is_set() or self.stats.get("status") != "live":
-                return False, "WS session is not live"
-
-            with self._pool_lock:
-                old_socks = list(self.sockets)
-                n = len(old_socks)
-                for i in range(n):
-                    self.sockets[i] = None
-
-            for s in old_socks:
-                if s:
-                    try:
-                        s.disconnect()
-                    except Exception:
-                        pass
-
-            with self._listen_lock:
-                self.listen_threads = [t for t in self.listen_threads if t.is_alive()]
-
-            ok = 0
-            last_err = None
-            for i in range(n):
-                if self.stop_event.is_set():
-                    break
-                try:
-                    new_s = self._connect(f"recycle{i}", max_retries=2, retry_delay=1.5)
-                    with self._pool_lock:
-                        if i < len(self.sockets):
-                            old_slot = self.sockets[i]
-                            self.sockets[i] = new_s
-                            if old_slot:
-                                try:
-                                    old_slot.disconnect()
-                                except Exception:
-                                    pass
-                            ok += 1
-                        else:
-                            new_s.disconnect()
-                except Exception as exc:
-                    last_err = str(exc)[:90]
-                if i < n - 1 and self.stop_event.wait(0.6):
-                    break
-
-            with self._stats_lock:
-                self.stats["recycles"] = int(self.stats.get("recycles", 0)) + 1
-                if ok == 0 and n > 0:
-                    self.stats["last_error"] = f"recycle failed: {last_err or 'no sockets'}"
-                elif ok < n:
-                    self.stats["last_error"] = f"recycle {ok}/{n} sockets ({last_err or ''})".strip()
-
-            if ok == 0 and n > 0:
-                return False, last_err or "No sockets reconnected during recycle"
-            append_panel_log(f"WS:{self.data.get('session_name', '?')}", f"WS recycle complete ({ok}/{n} sockets)")
-            return True, None
-        finally:
-            self._recycle_lock.release()
-
-    def _ws_recycle_loop(self):
-        if WS_WORKER_RECYCLE_SEC <= 0:
-            return
-        while not self.stop_event.is_set():
-            if self.stop_event.wait(WS_WORKER_RECYCLE_SEC):
-                break
-            if self.stop_event.is_set() or self.stats.get("status") != "live":
-                continue
-            self.recycle()
-
-    def stop(self):
-        if self.stats.get("status") == "stopped":
-            return
-        self.stop_event.set()
-        with self._stats_lock:
-            self.stats["status"] = "stopping"
-        self._cleanup()
-        append_panel_log(f"WS:{self.data.get('session_name', '?')}", "Stopped")
-
-    def _cleanup(self):
-        with self._pool_lock:
-            socks = list(self.sockets)
-            self.sockets = [None] * len(self.sockets)
-        for s in socks:
-            if s:
-                try:
-                    s.disconnect()
-                except Exception:
-                    pass
-
-        for t in (self.msg_thread, self.rename_thread, self.rotate_thread, self.health_thread, self.recycle_thread):
-            if t and t.is_alive():
-                t.join(timeout=1.5)
-        with self._listen_lock:
-            self.listen_threads = [t for t in self.listen_threads if t.is_alive()]
-
-        with self._stats_lock:
-            self.stats["status"] = "stopped"
-
-    def get_stats(self) -> dict:
-        if self._stats_lock.acquire(timeout=0.05):
-            try:
-                s = dict(self.stats)
-            finally:
-                self._stats_lock.release()
-        else:
-            s = dict(self.stats)
-
-        if self._pool_lock.acquire(timeout=0.05):
-            try:
-                live = sum(1 for x in self.sockets if x is not None) if self.sockets else 0
-                total = len(self.sockets) if self.sockets else self.pool_size
-            finally:
-                self._pool_lock.release()
-        else:
-            live = 0
-            total = self.pool_size
-
-        s["uptime"] = int(time.time() - s["start_time"]) if (s.get("start_time") and s.get("status") == "live") else 0
-        s["sockets_live"] = live
-        s["sockets_total"] = total
-        s["socket_pool"] = self.pool_size
-        return s
-
-
-# ======================== GROUP CREATOR LOOP ========================
-
-def is_creator_running(job_id: str) -> bool:
-    with tasks_lock:
-        return bool(group_creator_jobs.get(job_id, {}).get("running", False))
-
-
-def set_creator_running(job_id: str, running: bool):
-    with tasks_lock:
-        if job_id in group_creator_jobs:
-            group_creator_jobs[job_id]["running"] = running
-
-
-def log_creator(job_id: str, msg: str, created_id: Optional[str] = None, err: Optional[str] = None):
-    with tasks_lock:
-        job = group_creator_jobs.get(job_id)
-        if not job:
-            return
-        job["last_event"] = msg
-        job["last_update"] = datetime.now().strftime("%H:%M:%S")
-        if created_id:
-            job["created_ids"].append(created_id)
-            job["created_count"] = len(job["created_ids"])
-        if err:
-            job["errors"].append(err)
-    append_panel_log(f"GC_JOB {job_id}", msg)
-
-
-def group_creator_loop(job_id: str):
-    with tasks_lock:
-        job = group_creator_jobs.get(job_id)
-        if not job:
-            return
-        cl: Client = job["client"]
-        count = int(job["count"])
-        title_tpl = str(job["title_template"])
-        target_name = str(job["target_name"])
-        usernames = list(job["usernames"])
-        send_ping = bool(job["send_ping"])
-        min_cd = float(job["min_cooldown"])
-        max_cd = float(job["max_cooldown"])
-
-    log_creator(job_id, f"Resolving {len(usernames)} username(s)...")
-    resolved_ids, failed_users = resolve_usernames_to_ids(cl, usernames)
-    if failed_users:
-        log_creator(job_id, f"Unresolved: {', '.join(failed_users)}", err="; ".join(failed_users))
-
-    if len(resolved_ids) < 2:
-        set_creator_running(job_id, False)
-        log_creator(
-            job_id,
-            f"Need >=2 valid usernames (resolved {len(resolved_ids)})",
-            err=f"Only resolved {len(resolved_ids)} user IDs from {usernames}",
-        )
+# ── NCX.PY STYLE NC COMMANDS ─────────────────────────────────────────────────
+async def _cmd_nc_generic(update, context, nc_type, stream_func):
+    if context.bot.id != MAIN_BOT_ID:
         return
+    if not context.args:
+        return await update.message.reply_text(f"⚠️ Usage: {CMD_PREFIX}{nc_type} <name>")
+    base = " ".join(context.args)
+    chat_id = update.message.chat_id
+    controller.stop_attack(chat_id, nc_type)
+    key = f"{chat_id}_{nc_type}"
+    if key in active_attacks:
+        for t in active_attacks[key]: t.cancel()
+        del active_attacks[key]
+    stop_event = controller.get_stop_event(chat_id, nc_type)
+    stop_event.clear()
+    tasks = [asyncio.create_task(stream_func(bot, chat_id, base, stop_event)) for bot in bots]
+    active_attacks[key] = tasks
+    await update.message.reply_text(
+        f"☣️ *{nc_type.upper()} ACTIVATED* ☣️\n"
+        f"📝 Name: `{base}`\n🤖 Bots: `{len(bots)}`\n"
+        f"⚡ Mode: `MAX SPEED`\n🛑 Use `{CMD_PREFIX}stop` to stop",
+        parse_mode="Markdown"
+    )
 
-    log_creator(job_id, f"Resolved {len(resolved_ids)} users; creating {count} group(s)")
+@only_admin
+async def cmd_nc1(update, context): await _cmd_nc_generic(update, context, "nc1", ultra_nc1_stream)
+@only_admin
+async def cmd_nc2(update, context): await _cmd_nc_generic(update, context, "nc2", ultra_nc2_stream)
+@only_admin
+async def cmd_nc3(update, context): await _cmd_nc_generic(update, context, "nc3", ultra_nc3_stream)
+@only_admin
+async def cmd_nc4(update, context): await _cmd_nc_generic(update, context, "nc4", ultra_nc4_stream)
 
-    for idx in range(1, count + 1):
-        if not is_creator_running(job_id):
-            log_creator(job_id, "Stopped by user")
-            return
+# ── OLD MXS NC COMMANDS ───────────────────────────────────────────────────────
+async def _cmd_mxs_nc(update, context, attack_type, stream_func, label):
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        return await update.message.reply_text(f"⚠️ Usage: {CMD_PREFIX}{attack_type} <name>")
+    base = " ".join(context.args)
+    chat_id = update.message.chat_id
+    controller.stop_attack(chat_id, attack_type)
+    stop_event = controller.get_stop_event(chat_id, attack_type)
+    stop_event.clear()
+    tasks = []
+    for bot in bots:
+        for _ in range(controller.nc_threads):
+            tasks.append(asyncio.create_task(stream_func(bot, chat_id, base, stop_event)))
+    active_attacks[f"{chat_id}_{attack_type}"] = tasks
+    await update.message.reply_text(
+        f"⚡ *{label} ACTIVATED* ⚡\n📝 Name: `{base}`\n"
+        f"🤖 Bots: `{len(bots)}`\n🎨 Streams/Bot: `{controller.nc_threads}`\n🛑 Use `{CMD_PREFIX}stop` to stop",
+        parse_mode="Markdown"
+    )
 
-        rendered_title = title_tpl.replace("{TARGET}", target_name).replace("{N}", str(idx)).strip()
-        if not rendered_title:
-            rendered_title = f"Group {idx}"
+@only_admin
+async def cmd_gnc(update, context): await _cmd_mxs_nc(update, context, "gnc", ultra_nc_stream, "GODNC")
+@only_admin
+async def cmd_rnc(update, context):
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        return await update.message.reply_text(f"⚠️ Usage: {CMD_PREFIX}rnc <name>")
+    prefix = " ".join(context.args)
+    chat_id = update.message.chat_id
+    attack_type = "rnc"
+    controller.stop_attack(chat_id, attack_type)
+    key = f"{chat_id}_{attack_type}"
+    if key in active_attacks:
+        for t in active_attacks[key]: t.cancel()
+        del active_attacks[key]
+    stop_event = controller.get_stop_event(chat_id, attack_type)
+    stop_event.clear()
+    tasks = [asyncio.create_task(ultra_rnc_stream(bot, chat_id, prefix, stop_event)) for bot in bots]
+    active_attacks[key] = tasks
+    await update.message.reply_text(
+        f"💀 *RAIDNC ACTIVATED* 💀\n📝 Prefix: `{prefix}`\n"
+        f"🤖 Bots: `{len(bots)}`\n🛑 Use `{CMD_PREFIX}stop` to stop",
+        parse_mode="Markdown"
+    )
+@only_admin
+async def cmd_tnc(update, context): await _cmd_mxs_nc(update, context, "tnc", ultra_time_stream, "TIMENC")
+@only_admin
+async def cmd_wnc(update, context): await _cmd_mxs_nc(update, context, "wnc", ultra_wnc_stream, "WORDNC")
+@only_admin
+async def cmd_enc(update, context): await _cmd_mxs_nc(update, context, "enc", ultra_enc_stream, "EMONC")
 
-        made = False
-        for attempt in range(1, MAX_RETRIES + 1):
-            if not is_creator_running(job_id):
-                return
-            try:
-                tid_str = _create_single_group(cl, rendered_title, resolved_ids, send_ping)
-                log_creator(job_id, f"Created {idx}/{count} -> {tid_str}", created_id=tid_str)
-                made = True
-                break
-            except Exception as exc:
-                err_short = f"#{idx} attempt {attempt}: {str(exc)[:55]}"
-                backoff = min(300, 35 * attempt + random.uniform(5, 15))
-                log_creator(job_id, f"Rate/API backoff {backoff:.0f}s ({str(exc)[:30]})", err=err_short)
-                slept = 0.0
-                while slept < backoff and is_creator_running(job_id):
-                    step = min(1.0, backoff - slept)
-                    time.sleep(step)
-                    slept += step
-
-        if not made and is_creator_running(job_id):
-            log_creator(job_id, f"Skipped group {idx}/{count} after retries")
-
-        if idx < count and is_creator_running(job_id):
-            delay = random.uniform(min_cd, max_cd)
-            log_creator(job_id, f"Cooldown {delay:.1f}s before group {idx + 1}/{count}")
-            slept = 0.0
-            while slept < delay and is_creator_running(job_id):
-                step = min(1.0, delay - slept)
-                time.sleep(step)
-                slept += step
-
-    set_creator_running(job_id, False)
-    with tasks_lock:
-        done_n = group_creator_jobs.get(job_id, {}).get("created_count", 0)
-    log_creator(job_id, f"Completed ({done_n}/{count} created)")
-
-
-# ======================== WORKER LOOP & MULTI-GC SENDER ========================
-
-def is_task_running(task_id: str) -> bool:
-    with tasks_lock:
-        return bool(active_tasks.get(task_id, {}).get("running", False))
-
-
-def set_task_running(task_id: str, running: bool):
-    with tasks_lock:
-        if task_id in active_tasks:
-            active_tasks[task_id]["running"] = running
-
-
-def log_task(task_id: str, msg: str):
-    with tasks_lock:
-        task = active_tasks.get(task_id)
-        if not task:
-            return
-        task["last_event"] = msg
-        task["last_update"] = datetime.now().strftime("%H:%M:%S")
-    append_panel_log(f"TASK {task_id}", msg)
-
-
-def next_delay(speed_mode: str) -> float:
-    """Fast mode: 8-10 seconds. Slow mode: 50-60 seconds."""
-    if speed_mode == "fast":
-        return random.uniform(8.0, 10.0)
-    return random.uniform(50.0, 60.0)
-
-
-def _rename_thread_by_session(session_id: str, ua: str, tid_str: str, nc_title: str) -> tuple[bool, str]:
-    """Renames a single thread using WS socket (with REST fallback)."""
-    if not nc_title:
-        return True, ""
-    err_msg = ""
-
-    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None:
-        sock = None
-        try:
-            sock = make_ig_web_socket(sessionid=session_id, user_agent=ua)
-            for mode in ("dgw", "iris"):
-                try:
-                    sock.connect(dm_receive=mode)
-                    break
-                except Exception:
-                    continue
-            _apply_sock_timeout(sock, 8.0)
-            sock.rename_group(str(tid_str), nc_title[:75])
-            return True, ""
-        except Exception as exc:
-            err_msg = str(exc)[:60]
-        finally:
-            if sock is not None:
-                try:
-                    sock.disconnect()
-                except Exception:
-                    pass
-
+@only_admin
+async def cmd_gameover(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        await update.message.reply_text(f"⚠️ Usage: {CMD_PREFIX}over <target>")
+        return
+    target = escape_md(' '.join(context.args))
+    chat_id = update.message.chat_id
+    now = datetime.now()
+    current_date = now.strftime("%Y-%m-%d")
+    current_time = now.strftime("%H:%M:%S")
+    game_over_msg = (
+        f"=================================\n"
+        f"          Y O U  A R E  D E A D\n"
+        f"=================================\n\n"
+        f"🩸 𝙑𝙞𝙘𝙩𝙞𝙢: {target}\n"
+        f"🩸 𝙏𝙞𝙢𝙚 𝙤𝙛 𝘿𝙚𝙖𝙩𝙝: {current_time}\n"
+        f"🩸 𝘿𝙖𝙩𝙚: {current_date}\n\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f" 𝐃ᴀɴɢᴇʀ 𝐂ᴀʀᴇs\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━"
+    )
+    gameover_video = bot_config.get("gameover_video_url", DEFAULT_GAMEOVER_VIDEO_URL)
+    gameover_type = bot_config.get("gameover_video_type", "video")
     try:
-        resp = requests.post(
-            f"https://www.instagram.com/api/v1/direct_v2/threads/{tid_str}/update_title/",
-            headers={
-                "User-Agent": ua,
-                "X-IG-App-ID": "936619743392459",
-                "Referer": f"https://www.instagram.com/direct/t/{tid_str}/",
-            },
-            cookies={"sessionid": session_id},
-            data={"title": nc_title[:75]},
-            timeout=10,
-        )
-        if resp.status_code in (200, 201):
-            return True, ""
-        err_msg = f"{err_msg}; HTTP {resp.status_code}".strip("; ")
-    except Exception as exc:
-        err_msg = f"{err_msg}; {str(exc)[:50]}".strip("; ")
-
-    return False, err_msg
-
-
-def _do_nc_after_send(
-    task_id: str,
-    cl: Optional[Client],
-    session_id: Optional[str],
-    ua: str,
-    tid_str: str,
-    nc_title: str,
-):
-    if not nc_title or not is_task_running(task_id):
-        return
-    if cl is not None:
-        try:
-            cl.direct_thread_update_title(int(tid_str), nc_title)
-            log_task(task_id, f"NC updated {tid_str} -> {nc_title[:28]}")
-        except Exception as exc:
-            log_task(task_id, f"NC err {tid_str}: {str(exc)[:40]}")
-    elif session_id:
-        ok, err = _rename_thread_by_session(session_id, ua, tid_str, nc_title)
-        if ok:
-            log_task(task_id, f"NC updated {tid_str} -> {nc_title[:28]}")
+        if gameover_type == "photo":
+            await update.message.reply_photo(photo=gameover_video)
         else:
-            log_task(task_id, f"NC err {tid_str}: {err[:40]}")
-
-
-def worker_loop(task_id: str):
-    global GLOBAL_MESSAGES_SENT
-    with tasks_lock:
-        task = active_tasks.get(task_id)
-        if not task:
-            return
-        cl: Optional[Client] = task.get("client")
-        session_id: Optional[str] = task.get("session_id")
-        ua: str = task.get("ua") or random.choice(WS_UA_POOL)
-        thread_ids = list(task["thread_ids"])
-        target_name = task["target_name"]
-        speed_mode = task.get("speed_mode", "slow")
-        use_nc = bool(task.get("use_nc", True))
-
-    single_line_tpl = get_active_single_line_template()
-    title_tpl = get_active_group_title_template()
-    raw_nc = title_tpl.replace("{TARGET}", target_name).strip() or target_name.strip()
-    nc_title = format_nc_title(raw_nc) if (use_nc and raw_nc) else ""
-    round_num = 0
-
-    while is_task_running(task_id):
-        try:
-            round_num += 1
-            nc_label = "NC:ON" if use_nc else "NC:OFF"
-            log_task(task_id, f"Round {round_num} started ({speed_mode}, {nc_label})")
-            for tid_str in thread_ids:
-                if not is_task_running(task_id):
-                    break
-
-                expanded_msg = build_expanded_message(single_line_tpl, target_name)
-                subtle_link = make_subtle_z_link()
-                payload = (
-                    f"{subtle_link}\n\n{expanded_msg}"
-                    if random.choice([True, False])
-                    else f"{expanded_msg}\n\n{subtle_link}"
-                )
-
-                sent = False
-                for attempt in range(1, MAX_RETRIES + 1):
-                    if not is_task_running(task_id):
-                        break
-                    try:
-                        if cl is not None:
-                            cl.direct_send(payload, thread_ids=[int(tid_str)])
-                            sent = True
-                        elif session_id:
-                            s_ok, _, s_err = _send_and_rename_ws_gc(
-                                session_id=session_id,
-                                ua=ua,
-                                tid_str=tid_str,
-                                text_body=payload,
-                                nc_title=None,
-                            )
-                            if not s_ok:
-                                raise RuntimeError(s_err or "send failed")
-                            sent = True
-                        else:
-                            raise RuntimeError("No sender client or session")
-
-                        with tasks_lock:
-                            GLOBAL_MESSAGES_SENT += 1
-                            if task_id in active_tasks:
-                                active_tasks[task_id]["msg_count"] += 1
-                        log_task(task_id, f"Sent to {tid_str}")
-                        break
-                    except Exception as exc:
-                        wait = 30 * attempt
-                        log_task(task_id, f"Retry {attempt}/{MAX_RETRIES} ({str(exc)[:35]}) in {wait}s")
-                        time.sleep(wait)
-
-                if sent and use_nc and nc_title and is_task_running(task_id):
-                    _do_nc_after_send(task_id, cl, session_id, ua, tid_str, nc_title)
-                elif not sent and is_task_running(task_id):
-                    log_task(task_id, f"Skipped thread {tid_str} after retries")
-
-                delay = next_delay(speed_mode)
-                log_task(task_id, f"Cooldown {delay:.1f}s ({speed_mode})")
-                slept = 0.0
-                while slept < delay and is_task_running(task_id):
-                    step = min(1.0, delay - slept)
-                    time.sleep(step)
-                    slept += step
-        except Exception as exc:
-            log_task(task_id, f"Loop error: {str(exc)[:40]} (resting 60s)")
-            time.sleep(60)
-
-    log_task(task_id, "Stopped")
-
-
-def is_multi_gc_running(job_id: str) -> bool:
-    with tasks_lock:
-        return bool(multi_gc_jobs.get(job_id, {}).get("running", False))
-
-
-def set_multi_gc_running(job_id: str, running: bool):
-    with tasks_lock:
-        if job_id in multi_gc_jobs:
-            multi_gc_jobs[job_id]["running"] = running
-
-
-def log_multi_gc(job_id: str, msg: str, sent_inc: int = 0, rename_inc: int = 0):
-    global GLOBAL_MESSAGES_SENT
-    with tasks_lock:
-        job = multi_gc_jobs.get(job_id)
-        if not job:
-            return
-        if sent_inc > 0:
-            job["msg_count"] += sent_inc
-            GLOBAL_MESSAGES_SENT += sent_inc
-        if rename_inc > 0:
-            job["rename_count"] += rename_inc
-        job["last_event"] = msg
-        job["last_update"] = datetime.now().strftime("%H:%M:%S")
-    append_panel_log(f"MGC {job_id}", msg)
-
-
-def _send_and_rename_ws_gc(session_id: str, ua: str, tid_str: str, text_body: str, nc_title: Optional[str]) -> tuple[bool, bool, str]:
-    """Sends text and optionally renames GC using WS socket (with REST fallback for send & rename)."""
-    sent_ok = False
-    renamed_ok = False
-    err_msg = ""
-
-    if IGRAPIWEB_AVAILABLE and make_ig_web_socket is not None:
-        sock = None
-        try:
-            sock = make_ig_web_socket(sessionid=session_id, user_agent=ua)
-            for mode in ("dgw", "iris"):
-                try:
-                    sock.connect(dm_receive=mode)
-                    break
-                except Exception:
-                    continue
-            _apply_sock_timeout(sock, 8.0)
-            res = sock.send_message(str(tid_str), {"text": text_body})
-            if isinstance(res, dict) and (res.get("ok") is True or "message_id" in str(res)):
-                sent_ok = True
-            else:
-                sent_ok = True
-        except Exception as exc:
-            err_msg = str(exc)[:80]
-        finally:
-            if nc_title and sock is not None:
-                try:
-                    sock.rename_group(str(tid_str), nc_title[:75])
-                    renamed_ok = True
-                except Exception as exc:
-                    err_msg = f"{err_msg}; nc:{str(exc)[:50]}".strip("; ")
-            if sock is not None:
-                try:
-                    sock.disconnect()
-                except Exception:
-                    pass
-
-    if not sent_ok:
-        try:
-            resp = requests.post(
-                "https://www.instagram.com/api/v1/direct_v2/threads/broadcast/text/",
-                headers={
-                    "User-Agent": ua,
-                    "X-IG-App-ID": "936619743392459",
-                    "Referer": f"https://www.instagram.com/direct/t/{tid_str}/",
-                },
-                cookies={"sessionid": session_id},
-                data={"thread_ids": f"[{tid_str}]", "text": text_body},
-                timeout=10,
-            )
-            if resp.status_code in (200, 201):
-                sent_ok = True
-                err_msg = ""
-            else:
-                err_msg = f"HTTP {resp.status_code}"
-        except Exception as exc:
-            err_msg = str(exc)[:80]
-
-    if nc_title and not renamed_ok:
-        r_ok, r_err = _rename_thread_by_session(session_id, ua, tid_str, nc_title)
-        if r_ok:
-            renamed_ok = True
-            err_msg = ""
-        elif r_err:
-            err_msg = f"{err_msg}; nc:{r_err}".strip("; ")
-
-    return sent_ok, renamed_ok, err_msg
-
-
-def multi_gc_loop(job_id: str):
-    """Sends text to each GC, optionally changes that GC's name right after sending, then waits 8-10s (fast) or 50-60s (slow)."""
-    with tasks_lock:
-        job = multi_gc_jobs.get(job_id)
-        if not job:
-            return
-        cl: Optional[Client] = job.get("client")
-        session_id: Optional[str] = job.get("session_id")
-        ua: str = job.get("ua") or random.choice(WS_UA_POOL)
-        thread_ids = list(job["thread_ids"])
-        target_name = job["target_name"]
-        custom_text = (job.get("custom_text") or "").strip()
-        nc_text = (job.get("nc_text") or "").strip()
-        speed_mode = job.get("speed_mode", "slow")
-        use_nc = bool(job.get("use_nc", True))
-
-    single_line_tpl = get_active_single_line_template()
-    title_tpl = get_active_group_title_template()
-    round_num = 0
-
-    while is_multi_gc_running(job_id):
-        round_num += 1
-        log_multi_gc(job_id, f"Round {round_num} ({speed_mode}, {'with NC' if use_nc else 'without NC'})")
-
-        for tid_str in thread_ids:
-            if not is_multi_gc_running(job_id):
-                break
-
-            if custom_text:
-                link = make_subtle_z_link()
-                emoji = random.choice(WS_EMOJI_POOL)
-                payload = f"{link}\n\n{custom_text} <{emoji}>{WS_FOOTER}"
-            else:
-                expanded = build_expanded_message(single_line_tpl, target_name)
-                link = make_subtle_z_link()
-                payload = f"{link}\n\n{expanded}"
-
-            nc_title = None
-            if use_nc:
-                base_nc = nc_text if nc_text else title_tpl
-                raw_nc = base_nc.replace("{TARGET}", target_name).strip() or target_name.strip() or "GC"
-                nc_title = format_nc_title(raw_nc)
-
-            sent_ok = False
-            renamed_ok = False
-            last_err = ""
-
-            if cl is not None:
-                try:
-                    cl.direct_send(payload, thread_ids=[int(tid_str)])
-                    sent_ok = True
-                except Exception as exc:
-                    last_err = str(exc)[:60]
-
-                if use_nc and nc_title:
-                    try:
-                        cl.direct_thread_update_title(int(tid_str), nc_title)
-                        renamed_ok = True
-                    except Exception as exc:
-                        last_err = f"{last_err}; nc:{str(exc)[:40]}".strip("; ")
-            elif session_id:
-                sent_ok, renamed_ok, last_err = _send_and_rename_ws_gc(
-                    session_id=session_id,
-                    ua=ua,
-                    tid_str=tid_str,
-                    text_body=payload,
-                    nc_title=nc_title if use_nc else None,
-                )
-
-            if sent_ok:
-                status_str = f"Sent -> {tid_str}"
-                if use_nc:
-                    status_str += (" + NC" if renamed_ok else " (NC err)")
-                log_multi_gc(job_id, status_str, sent_inc=1, rename_inc=1 if renamed_ok else 0)
-            else:
-                log_multi_gc(job_id, f"Err {tid_str}: {last_err[:45]}")
-
-            if not is_multi_gc_running(job_id):
-                break
-
-            delay = next_delay(speed_mode)
-            log_multi_gc(job_id, f"Next in {delay:.1f}s ({speed_mode})")
-            slept = 0.0
-            while slept < delay and is_multi_gc_running(job_id):
-                step = min(0.5, delay - slept)
-                time.sleep(step)
-                slept += step
-
-    log_multi_gc(job_id, "Stopped")
-
-
-# ======================== REQUEST SCHEMAS ========================
-
-class SessionLoginReq(BaseModel):
-    session_id: str
-
-
-class PasswordLoginReq(BaseModel):
-    username: str
-    password: str
-    two_factor_code: Optional[str] = None
-
-
-class StartTaskReq(BaseModel):
-    username: Optional[str] = None
-    ws_uid: Optional[str] = None
-    session_id: Optional[str] = None
-    thread_ids: list[str]
-    target_name: str
-    speed_mode: Optional[str] = "slow"
-    use_nc: Optional[bool] = True
-
-
-class StartMultiGcReq(BaseModel):
-    username: Optional[str] = None
-    ws_uid: Optional[str] = None
-    session_id: Optional[str] = None
-    thread_ids: list[str]
-    target_name: Optional[str] = ""
-    custom_text: Optional[str] = ""
-    nc_text: Optional[str] = ""
-    speed_mode: Optional[str] = "slow"
-    use_nc: Optional[bool] = True
-
-
-class TemplateReq(BaseModel):
-    template: str
-    group_title_template: Optional[str] = None
-
-
-class CreateGroupsReq(BaseModel):
-    username: str
-    count: int = 1
-    title_template: Optional[str] = None
-    target_name: Optional[str] = ""
-    usernames: list[str] = []
-    send_ping: Optional[bool] = True
-    min_cooldown: Optional[float] = 25.0
-    max_cooldown: Optional[float] = 45.0
-
-
-class AddUserToGroupReq(BaseModel):
-    username: str
-    thread_ids: list[str]
-    member_input: str
-    cooldown_sec: Optional[float] = 25.0
-
-
-class InviteLinksReq(BaseModel):
-    username: str
-    thread_ids: list[str]
-
-
-class WsAddReq(BaseModel):
-    session_name: str
-    session_id: str
-    gc_name_text: str
-    msg_text: str
-    thread_id: str
-    thread_ids: Optional[list[str]] = None
-    socket_pool: Optional[int] = None
-    delay_min: float = 0.1
-    delay_max: float = 0.2
-    rename_min: float = 5.0
-    rename_max: float = 15.0
-    auto_start: Optional[bool] = True
-
-
-class WsAdjustReq(BaseModel):
-    msg_delta: Optional[float] = None
-    rename_delta: Optional[float] = None
-
-
-class WsSocketsReq(BaseModel):
-    socket_pool: int
-
-
-# ======================== AUTH / SESSION RESOLUTION ========================
-
-def _resolve_sender_auth(username: Optional[str], ws_uid: Optional[str], session_id: Optional[str]):
-    """Returns (client_or_none, session_id_or_none, ua_or_none, label)."""
-    raw_sid = clean_session_id(session_id or "")
-    if raw_sid:
-        return None, raw_sid, random.choice(WS_UA_POOL), "sessionid"
-
-    uid_clean = (ws_uid or "").strip()
-    if uid_clean:
-        with ws_lock:
-            w = ws_sessions.get(uid_clean)
-        if not w:
-            raise RuntimeError(f"WS session '{uid_clean}' not found.")
-        return None, clean_session_id(w.data.get("session_id", "")), w.data.get("ua"), f"WS:{w.data.get('session_name', uid_clean)}"
-
-    uname = (username or "").strip().lstrip("@")
-    if uname:
-        cl = get_or_resume_client(uname)
-        return cl, None, None, f"@{uname}"
-
-    with ws_lock:
-        first_w = next(iter(ws_sessions.values()), None)
-    if first_w and first_w.data.get("session_id"):
-        return None, clean_session_id(first_w.data["session_id"]), first_w.data.get("ua"), f"WS:{first_w.data.get('session_name', 'ws')}"
-
-    raise RuntimeError("Select a WS login session, saved account, or enter a Session ID.")
-
-
-# ======================== LIFESPAN & APP ========================
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    saved_ws = load_ws_sessions_disk()
-    with ws_lock:
-        for uid, rec in saved_ws.items():
-            if isinstance(rec, dict) and rec.get("session_id") and rec.get("thread_id"):
-                rec["_uid"] = uid
-                ws_sessions[uid] = WsSessionWorker(rec)
-        to_start = [(uid, w) for uid, w in ws_sessions.items() if w.data.get("auto_start", False)]
-    for uid, w in to_start:
-        threading.Thread(target=w.start, daemon=True).start()
-    append_panel_log("SYS", "Panel server initialized")
-    yield
-
-
-app = FastAPI(title="IG Web Controller", lifespan=lifespan)
-
-
-# ======================== API ROUTES ========================
-
-@app.get("/api/state")
-async def api_state(x_panel_token: Optional[str] = Header(default=None), token: Optional[str] = None):
-    verify_auth(x_panel_token, token)
-    cpu = psutil.cpu_percent(interval=None)
-    ram = psutil.virtual_memory()
-    proc_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
-
-    tasks_view = []
-    multi_gc_view = []
-    creator_view = []
-    running_count = 0
-
-    if tasks_lock.acquire(timeout=0.05):
-        try:
-            tasks_view = [
-                {
-                    "task_id": tid,
-                    "username": info.get("username"),
-                    "target_name": info.get("target_name"),
-                    "thread_ids": [str(x) for x in info.get("thread_ids", [])],
-                    "speed_mode": info.get("speed_mode", "slow"),
-                    "use_nc": bool(info.get("use_nc", True)),
-                    "running": info.get("running"),
-                    "msg_count": info.get("msg_count", 0),
-                    "last_event": info.get("last_event", ""),
-                    "last_update": info.get("last_update", ""),
-                }
-                for tid, info in active_tasks.items()
-            ]
-            multi_gc_view = [
-                {
-                    "job_id": jid,
-                    "label": j.get("label", ""),
-                    "target_name": j.get("target_name", ""),
-                    "thread_ids": [str(x) for x in j.get("thread_ids", [])],
-                    "speed_mode": j.get("speed_mode", "slow"),
-                    "use_nc": bool(j.get("use_nc", True)),
-                    "running": bool(j.get("running", False)),
-                    "msg_count": j.get("msg_count", 0),
-                    "rename_count": j.get("rename_count", 0),
-                    "last_event": j.get("last_event", ""),
-                    "last_update": j.get("last_update", ""),
-                }
-                for jid, j in multi_gc_jobs.items()
-            ]
-            creator_view = [
-                {
-                    "job_id": jid,
-                    "username": j.get("username"),
-                    "count": j.get("count", 0),
-                    "created_count": j.get("created_count", 0),
-                    "created_ids": list(j.get("created_ids", [])),
-                    "running": bool(j.get("running", False)),
-                    "last_event": j.get("last_event", ""),
-                    "last_update": j.get("last_update", ""),
-                    "errors": list(j.get("errors", []))[-5:],
-                }
-                for jid, j in group_creator_jobs.items()
-            ]
-            running_count = (
-                sum(1 for t in active_tasks.values() if t.get("running"))
-                + sum(1 for j in multi_gc_jobs.values() if j.get("running"))
-            )
-        finally:
-            tasks_lock.release()
-
-    ws_view = []
-    ws_live_count = 0
-    if ws_lock.acquire(timeout=0.05):
-        try:
-            ws_items = list(ws_sessions.items())
-        finally:
-            ws_lock.release()
+            await update.message.reply_video(video=gameover_video)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Video error: {e}")
+    await update.message.reply_text(game_over_msg, parse_mode="Markdown")
+    try:
+        await context.bot.set_chat_title(chat_id, f"☠️ DECEASED: {target.upper()} ☠️"[:128])
+    except:
+        pass
+    try:
+        await context.bot.set_chat_description(chat_id, f"💀 GAME OVER - {target} - {current_date} {current_time}")
+    except:
+        pass
+
+@only_admin
+async def cmd_spamemo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        await update.message.reply_text(f"⚠️ Usage: {CMD_PREFIX}spmemo <text>")
+        return
+    target = ' '.join(context.args)
+    chat_id = update.message.chat_id
+    attack_type = "spmemo"
+    controller.stop_spamemo(chat_id)
+    stop_event = controller.get_stop_event(chat_id, attack_type)
+    stop_event.clear()
+    tasks = [asyncio.create_task(spamemo_multi(bot, chat_id, target, controller.spamemo_threads, stop_event, bot.id)) for bot in bots]
+    active_attacks[f"{chat_id}_{attack_type}"] = tasks
+    total_streams = len(bots) * controller.spamemo_threads
+    await update.message.reply_text(
+        f"🔱 *SPAMEMO ACTIVATED* 🔱\n📝 Target: `{target}`\n"
+        f"🤖 Bots: `{len(bots)}`\n🧵 Threads/bot: `{controller.spamemo_threads}`\n"
+        f"⚡ Total streams: `{total_streams}`\n🛑 Use `{CMD_PREFIX}stopspam` to stop",
+        parse_mode="Markdown"
+    )
+
+@only_admin
+async def cmd_spamthreads(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        await update.message.reply_text(f"📊 *Current spam threads:* `{controller.spamemo_threads}`\n📝 Usage: `{CMD_PREFIX}spamthreads <20-50>`", parse_mode="Markdown")
+        return
+    try:
+        threads = int(context.args[0])
+        old = controller.spamemo_threads
+        new = controller.set_spamemo_threads(threads)
+        await update.message.reply_text(f"✅ Spam threads changed from `{old}` to `{new}`", parse_mode="Markdown")
+    except ValueError:
+        await update.message.reply_text("❌ Invalid number! Use 20-50")
+
+@only_admin
+async def cmd_threadstatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    total_streams = len(bots) * controller.spamemo_threads
+    await update.message.reply_text(
+        f"⚡ *THREAD STATUS* ⚡\n\n📨 Spamemo Threads: `{controller.spamemo_threads}`\n"
+        f"🤖 Total Bots: `{len(bots)}`\n⚡ Total Streams: `{total_streams}`\n🚀 Speed: `INSTANT`",
+        parse_mode="Markdown"
+    )
+
+@only_admin
+async def cmd_stopspam(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    chat_id = update.message.chat_id
+    if controller.stop_spamemo(chat_id):
+        key = f"{chat_id}_spamemo"
+        if key in active_attacks:
+            for t in active_attacks[key]: t.cancel()
+            del active_attacks[key]
+        await update.message.reply_text("🛑 *SPAMEMO STOPPED!* 🛑", parse_mode="Markdown")
     else:
-        ws_items = list(ws_sessions.items())
+        await update.message.reply_text("❌ No active spmemo attack")
 
-    for uid, w in ws_items:
-        st = w.get_stats()
-        if st.get("status") == "live":
-            ws_live_count += 1
-        ws_view.append({
-            "uid": uid,
-            "session_name": w.data.get("session_name", "Unnamed"),
-            "thread_id": w.data.get("thread_id", ""),
-            "thread_ids": w.data.get("thread_ids", [w.data.get("thread_id", "")]),
-            "gc_name_text": w.data.get("gc_name_text", ""),
-            "msg_text": w.data.get("msg_text", ""),
-            "socket_pool": w.pool_size,
-            "delay_min": w.data.get("delay_min", 0.1),
-            "delay_max": w.data.get("delay_max", 0.2),
-            "rename_min": w.data.get("rename_min", 5.0),
-            "rename_max": w.data.get("rename_max", 15.0),
-            "auto_start": bool(w.data.get("auto_start", False)),
-            "device_id": str(w.data.get("device_id", ""))[:12],
-            "stats": st,
-        })
-
-    with logs_lock:
-        logs_snapshot = list(PANEL_LOGS)
-
-    return {
-        "accounts": load_saved_accounts(),
-        "template": get_active_single_line_template(),
-        "group_title_template": get_active_group_title_template(),
-        "is_custom_template": os.path.exists(TEMPLATE_FILE),
-        "tasks": tasks_view,
-        "multi_gc_jobs": multi_gc_view,
-        "group_creator_jobs": creator_view,
-        "ws_sessions": ws_view,
-        "logs": logs_snapshot,
-        "igrapiweb_available": IGRAPIWEB_AVAILABLE,
-        "ws_socket_pool": WS_SOCKET_POOL,
-        "min_safe_add_cooldown": MIN_SAFE_ADD_COOLDOWN,
-        "global_messages_sent": GLOBAL_MESSAGES_SENT,
-        "uptime": str(datetime.now() - BOT_START_TIME).split(".")[0],
-        "stats": {
-            "cpu_percent": round(cpu, 1),
-            "ram_percent": round(ram.percent, 1),
-            "ram_used_gb": round(ram.used / (1024**3), 2),
-            "ram_total_gb": round(ram.total / (1024**3), 2),
-            "rss_mb": round(proc_mb, 1),
-            "running_tasks": running_count + ws_live_count,
-        },
-    }
-
-
-@app.delete("/api/logs")
-def api_clear_logs(x_panel_token: Optional[str] = Header(default=None), token: Optional[str] = None):
-    verify_auth(x_panel_token, token)
-    with logs_lock:
-        PANEL_LOGS.clear()
-    return {"ok": True}
-
-
-# ---------- WS Multi-Sender API Endpoints ----------
-
-@app.get("/api/ws/sessions")
-def api_ws_list(x_panel_token: Optional[str] = Header(default=None), token: Optional[str] = None):
-    verify_auth(x_panel_token, token)
-    with ws_lock:
-        items = [
-            {
-                "uid": uid,
-                "session_name": w.data.get("session_name"),
-                "thread_id": w.data.get("thread_id"),
-                "thread_ids": w.data.get("thread_ids", [w.data.get("thread_id", "")]),
-                "gc_name_text": w.data.get("gc_name_text"),
-                "msg_text": w.data.get("msg_text"),
-                "socket_pool": w.pool_size,
-                "delay_min": w.data.get("delay_min"),
-                "delay_max": w.data.get("delay_max"),
-                "rename_min": w.data.get("rename_min"),
-                "rename_max": w.data.get("rename_max"),
-                "auto_start": bool(w.data.get("auto_start", False)),
-                "stats": w.get_stats(),
-            }
-            for uid, w in ws_sessions.items()
-        ]
-    return {"ok": True, "igrapiweb_available": IGRAPIWEB_AVAILABLE, "socket_pool": WS_SOCKET_POOL, "sessions": items}
-
-
-@app.post("/api/ws/sessions")
-def api_ws_add(
-    body: WsAddReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    sname = body.session_name.strip()
-    sid = clean_session_id(body.session_id)
-    tids = parse_thread_ids(body.thread_ids or [])
-    tid = body.thread_id.strip()
-    if tid.isdigit() and tid not in tids:
-        tids.insert(0, tid)
-    gc_text = body.gc_name_text.strip()
-    msg_text = body.msg_text.strip()
-
-    if not sname or not sid or not tids or not gc_text or not msg_text:
-        raise HTTPException(status_code=400, detail="Session name, session ID, GC name text, message text, and at least 1 numeric thread ID are required.")
-    if body.delay_min < 0.01 or body.delay_max < body.delay_min:
-        raise HTTPException(status_code=400, detail="Invalid message delays (min >= 0.01, max >= min).")
-    if body.rename_min < 1.0 or body.rename_max < body.rename_min:
-        raise HTTPException(status_code=400, detail="Invalid rename delays (min >= 1.0, max >= min).")
-
-    primary_tid = tids[0]
-    pool_size = clamp_socket_pool(body.socket_pool if body.socket_pool is not None else WS_SOCKET_POOL)
-
-    with ws_lock:
-        dup = next(
-            (w for w in ws_sessions.values() if w.data.get("session_id") == sid and w.data.get("thread_id") == primary_tid),
-            None,
-        )
-        if dup:
-            raise HTTPException(status_code=400, detail="Duplicate session_id + thread_id already exists in WS sessions.")
-        existing = next((w for w in ws_sessions.values() if w.data.get("session_id") == sid), None)
-
-    ua = existing.data.get("ua") if existing and existing.data.get("ua") else random.choice(WS_UA_POOL)
-    dev_id = existing.data.get("device_id") if existing and existing.data.get("device_id") else uuid.uuid4().hex
-    uid = uuid.uuid4().hex[:12]
-
-    should_start = bool(True if body.auto_start is None else body.auto_start)
-    rec = {
-        "_uid": uid,
-        "session_name": sname,
-        "session_id": sid,
-        "gc_name_text": gc_text,
-        "msg_text": msg_text,
-        "thread_id": primary_tid,
-        "thread_ids": tids,
-        "socket_pool": pool_size,
-        "delay_min": float(body.delay_min),
-        "delay_max": float(body.delay_max),
-        "rename_min": float(body.rename_min),
-        "rename_max": float(body.rename_max),
-        "ua": ua,
-        "device_id": dev_id,
-        "auto_start": should_start,
-    }
-
-    worker = WsSessionWorker(rec)
-    with ws_lock:
-        ws_sessions[uid] = worker
-
-    if should_start:
-        threading.Thread(target=worker.start, daemon=True).start()
-
-    save_ws_sessions_disk()
-    append_panel_log("WS", f"Added session '{sname}' ({uid})")
-    return {
-        "ok": True,
-        "uid": uid,
-        "started": should_start,
-        "error": None,
-        "stats": worker.get_stats(),
-    }
-
-
-@app.post("/api/ws/sessions/{uid}/start")
-def api_ws_start(
-    uid: str,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    with ws_lock:
-        w = ws_sessions.get(uid)
-    if not w:
-        raise HTTPException(status_code=404, detail="WS session not found.")
-    w.data["auto_start"] = True
-    threading.Thread(target=w.start, daemon=True).start()
-    save_ws_sessions_disk()
-    return {"ok": True, "uid": uid, "stats": w.get_stats()}
-
-
-@app.post("/api/ws/sessions/{uid}/stop")
-def api_ws_stop(
-    uid: str,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    with ws_lock:
-        w = ws_sessions.get(uid)
-    if not w:
-        raise HTTPException(status_code=404, detail="WS session not found.")
-    w.data["auto_start"] = False
-    threading.Thread(target=w.stop, daemon=True).start()
-    save_ws_sessions_disk()
-    return {"ok": True, "uid": uid, "stats": w.get_stats()}
-
-
-@app.post("/api/ws/sessions/{uid}/recycle")
-def api_ws_recycle(
-    uid: str,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    with ws_lock:
-        w = ws_sessions.get(uid)
-    if not w:
-        raise HTTPException(status_code=404, detail="WS session not found.")
-    if w.stats.get("status") != "live":
-        raise HTTPException(status_code=400, detail="WS session is not live.")
-    threading.Thread(target=w.recycle, daemon=True).start()
-    return {"ok": True, "uid": uid, "stats": w.get_stats()}
-
-
-@app.post("/api/ws/sessions/{uid}/sockets")
-def api_ws_sockets(
-    uid: str,
-    body: WsSocketsReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    with ws_lock:
-        w = ws_sessions.get(uid)
-    if not w:
-        raise HTTPException(status_code=404, detail="WS session not found.")
-    applied = w.set_socket_pool_size(body.socket_pool)
-    save_ws_sessions_disk()
-    return {"ok": True, "uid": uid, "socket_pool": applied, "stats": w.get_stats()}
-
-
-@app.post("/api/ws/sessions/{uid}/adjust")
-def api_ws_adjust(
-    uid: str,
-    body: WsAdjustReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    with ws_lock:
-        w = ws_sessions.get(uid)
-    if not w:
-        raise HTTPException(status_code=404, detail="WS session not found.")
-
-    if body.msg_delta is not None:
-        nm = max(0.01, float(w.data.get("delay_min", 0.1)) + float(body.msg_delta))
-        nx = max(nm, float(w.data.get("delay_max", 0.2)) + float(body.msg_delta))
-        w.data["delay_min"] = round(nm, 2)
-        w.data["delay_max"] = round(nx, 2)
-
-    if body.rename_delta is not None:
-        nm = max(1.0, float(w.data.get("rename_min", 5.0)) + float(body.rename_delta))
-        nx = max(nm, float(w.data.get("rename_max", 15.0)) + float(body.rename_delta))
-        w.data["rename_min"] = round(nm, 1)
-        w.data["rename_max"] = round(nx, 1)
-
-    save_ws_sessions_disk()
-    return {
-        "ok": True,
-        "uid": uid,
-        "delay_min": w.data["delay_min"],
-        "delay_max": w.data["delay_max"],
-        "rename_min": w.data["rename_min"],
-        "rename_max": w.data["rename_max"],
-    }
-
-
-@app.delete("/api/ws/sessions/{uid}")
-def api_ws_delete(
-    uid: str,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    with ws_lock:
-        w = ws_sessions.pop(uid, None)
-    if not w:
-        raise HTTPException(status_code=404, detail="WS session not found.")
-    threading.Thread(target=w.stop, daemon=True).start()
-    save_ws_sessions_disk()
-    append_panel_log("WS", f"Deleted session {uid}")
-    return {"ok": True, "deleted": uid}
-
-
-# ---------- Existing Instagrapi, Thread Fetcher & Group Endpoints ----------
-
-@app.post("/api/login/session")
-def api_login_session(
-    body: SessionLoginReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    cleaned = clean_session_id(body.session_id)
-    if not cleaned:
-        raise HTTPException(status_code=400, detail="Session ID is empty.")
+@only_admin
+async def cmd_ncthreads(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        await update.message.reply_text(f"📊 *Current NC threads/bot:* `{controller.nc_threads}`\n📝 Usage: `{CMD_PREFIX}ncthreads <1-50>`", parse_mode="Markdown")
+        return
     try:
-        cl = make_ig_client()
-        cl.login_by_sessionid(cleaned)
-        if not getattr(cl, "user_id", None):
-            info = cl.account_info()
-            if getattr(info, "pk", None):
-                cl.user_id = int(info.pk)
-        if not getattr(cl, "user_id", None):
-            raise RuntimeError("Could not verify Instagram user ID.")
-        uname = resolve_username(cl)
-        save_session(cl, uname, "sessionid")
-        append_panel_log("AUTH", f"Session login success for @{uname}")
-        return {"ok": True, "username": uname, "user_id": str(cl.user_id)}
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"{type(exc).__name__}: {str(exc)[:180]}")
+        threads = int(context.args[0])
+        old = controller.nc_threads
+        controller.nc_threads = max(1, min(50, threads))
+        await update.message.reply_text(f"✅ NC threads changed from `{old}` to `{controller.nc_threads}`", parse_mode="Markdown")
+    except ValueError:
+        await update.message.reply_text("❌ Invalid number! Use 1-50")
 
-
-@app.post("/api/login/password")
-def api_login_password(
-    body: PasswordLoginReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    uname = body.username.strip().lstrip("@")
-    if not uname or not body.password:
-        raise HTTPException(status_code=400, detail="Username and password are required.")
-
-    cl = None
+# ── MUSIC (NCX.PY fast version) ───────────────────────────────────────────────
+async def cmd_song(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """🎵 Download song from Spotify/JioSaavn"""
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        await update.message.reply_text(f"📋 Usage: {CMD_PREFIX}song <song name>\nExample: {CMD_PREFIX}song Tum Hi Ho")
+        return
+    query = ' '.join(context.args)
+    status_msg = await update.message.reply_text(f"🔍 Searching *{query}*...", parse_mode="Markdown")
     try:
-        if body.two_factor_code and uname in pending_2fa:
-            cl = pending_2fa[uname]["client"]
-            cl.login(uname, body.password, verification_code=body.two_factor_code.strip())
-            pending_2fa.pop(uname, None)
-            save_session(cl, uname, "password+2fa")
-            append_panel_log("AUTH", f"Password+2FA login success for @{uname}")
-            return {"ok": True, "username": uname, "user_id": str(cl.user_id)}
+        session = await get_http_session()
+        async with session.get(f"{SPOTIFY_API}?query={query}") as resp:
+            if resp.status != 200:
+                await status_msg.edit_text(f"❌ API error: Status {resp.status}")
+                return
+            data = await resp.json()
+        songs = data.get('results', []) or data.get('songs', []) or data.get('data', []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not songs:
+            await status_msg.edit_text(f"❌ No results found for: {query}")
+            return
+        valid_songs = [s for s in songs if s.get('media_url')]
+        if not valid_songs:
+            await status_msg.edit_text(f"❌ No downloadable songs found for: {query}")
+            return
+        song = valid_songs[0]
+        song_name = song.get('song') or song.get('title') or song.get('name') or query
+        media_url = song.get('media_url')
+        caption = f"🎵 *{song_name}* 𝐌ᴇxxʏ"
+        await status_msg.edit_text(f"⏳ Downloading *{song_name}*...")
+        try:
+            async with DOWNLOAD_SEMAPHORE:
+                session = await get_http_session()
+                async with session.get(media_url, timeout=30) as audio_resp:
+                    if audio_resp.status != 200:
+                        await status_msg.edit_text(f"❌ Failed to download: Status {audio_resp.status}")
+                        return
+                    audio_data = await audio_resp.read()
+        except asyncio.TimeoutError:
+            await status_msg.edit_text("❌ Download timeout. Please try again.")
+            return
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+            tmp.write(audio_data)
+            tmp_path = tmp.name
+        try:
+            await update.message.reply_audio(audio=open(tmp_path, 'rb'), title=song_name[:100], caption=caption, parse_mode="Markdown")
+        finally:
+            try: os.unlink(tmp_path)
+            except: pass
+        await status_msg.delete()
+    except aiohttp.ClientError as e:
+        await status_msg.edit_text(f"❌ Network error: {str(e)}")
+    except json.JSONDecodeError:
+        await status_msg.edit_text("❌ Invalid response from API")
+    except Exception as e:
+        logger.error(f"Song error: {e}")
+        await status_msg.edit_text(f"❌ Error: {str(e)}")
 
-        cl = make_ig_client()
-        cl.login(uname, body.password)
-        save_session(cl, uname, "password")
-        append_panel_log("AUTH", f"Password login success for @{uname}")
-        return {"ok": True, "username": uname, "user_id": str(cl.user_id)}
-    except TwoFactorRequired:
-        if cl is not None:
-            pending_2fa[uname] = {"client": cl, "password": body.password}
-        return JSONResponse(
-            status_code=202,
-            content={"two_factor_required": True, "username": uname, "detail": "Enter 6-digit 2FA code."},
-        )
-    except BadPassword:
-        raise HTTPException(status_code=401, detail="Incorrect Instagram password.")
-    except ClientNeedsUpgradeError:
-        raise HTTPException(
-            status_code=400,
-            detail="Instagram rejected app version (ClientNeedsUpgradeError). Upgrade instagrapi, set IG_APP_VERSION / IG_VERSION_CODE, or use Session ID fallback.",
-        )
-    except Exception as exc:
-        msg = str(exc)
-        if "out of date" in msg.lower() or "upgrade your app" in msg.lower():
-            msg = f"{msg} — Upgrade instagrapi or set IG_APP_VERSION / IG_VERSION_CODE, or use Session ID fallback."
-        raise HTTPException(status_code=400, detail=f"{type(exc).__name__}: {msg[:200]}")
-
-
-@app.delete("/api/accounts/{username}")
-def api_delete_account(
-    username: str,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    delete_saved_account(username)
-    append_panel_log("AUTH", f"Deleted saved account @{username}")
-    return {"ok": True, "removed": username}
-
-
-@app.get("/api/threads")
-def api_threads_query(
-    username: Optional[str] = None,
-    ws_uid: Optional[str] = None,
-    session_id: Optional[str] = None,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
+async def cmd_spotify(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """🎵 Search Spotify and pick from top 5"""
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        await update.message.reply_text(f"📋 Usage: {CMD_PREFIX}spotify <song name>\nExample: {CMD_PREFIX}spotify Kesariya")
+        return
     try:
-        cl, sid, ua, _ = _resolve_sender_auth(username, ws_uid, session_id)
-        if cl is not None:
-            return {"ok": True, "threads": list_threads(cl)}
-        return {"ok": True, "threads": fetch_threads_via_sessionid(sid or "", ua=ua)}
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"{type(exc).__name__}: {str(exc)[:180]}")
-
-
-@app.get("/api/threads/{username}")
-def api_threads(
-    username: str,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    try:
-        cl = get_or_resume_client(username)
-        return {"ok": True, "threads": list_threads(cl)}
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"{type(exc).__name__}: {str(exc)[:180]}")
-
-
-@app.post("/api/groups/create")
-def api_create_groups(
-    body: CreateGroupsReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    uname = body.username.strip().lstrip("@")
-    count = int(body.count or 1)
-    unames = parse_usernames(body.usernames)
-    if not uname:
-        raise HTTPException(status_code=400, detail="Account username is required.")
-    if count < 1 or count > 50:
-        raise HTTPException(status_code=400, detail="Group count must be between 1 and 50.")
-    if len(unames) < 2:
-        raise HTTPException(status_code=400, detail="Enter at least 2 usernames (comma-separated) to create a group.")
-
-    min_cd = max(10.0, float(body.min_cooldown if body.min_cooldown is not None else 25.0))
-    max_cd = max(min_cd, float(body.max_cooldown if body.max_cooldown is not None else 45.0))
-    title_tpl = (body.title_template or "").strip() or get_active_group_title_template()
-    target_name = (body.target_name or "").strip()
-    send_ping = bool(True if body.send_ping is None else body.send_ping)
-
-    try:
-        cl = get_or_resume_client(uname)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-    job_id = f"G{uuid.uuid4().hex[:6].upper()}"
-    with tasks_lock:
-        group_creator_jobs[job_id] = {
-            "job_id": job_id,
-            "client": cl,
-            "username": uname,
-            "count": count,
-            "title_template": title_tpl,
-            "target_name": target_name,
-            "usernames": unames,
-            "send_ping": send_ping,
-            "min_cooldown": min_cd,
-            "max_cooldown": max_cd,
-            "running": True,
-            "created_count": 0,
-            "created_ids": [],
-            "errors": [],
-            "last_event": f"Queued ({count} groups, {len(unames)} users, {min_cd:.0f}-{max_cd:.0f}s cd)",
-            "last_update": datetime.now().strftime("%H:%M:%S"),
-        }
-
-    threading.Thread(target=group_creator_loop, args=(job_id,), daemon=True).start()
-    return {"ok": True, "job_id": job_id, "count": count, "usernames": unames}
-
-
-@app.post("/api/groups/create/{job_id}/stop")
-def api_stop_group_creator(
-    job_id: str,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    set_creator_running(job_id, False)
-    return {"ok": True, "job_id": job_id}
-
-
-@app.post("/api/groups/add-user")
-def api_add_user_to_group(
-    body: AddUserToGroupReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    uname = body.username.strip().lstrip("@")
-    tids = parse_thread_ids(body.thread_ids)
-    raw_member = (body.member_input or "").strip()
-    if not uname or not tids or not raw_member:
-        raise HTTPException(
-            status_code=400,
-            detail="Account username, at least 1 numeric group thread ID, and a target user ID or @username are required.",
-        )
-
-    requested_cd = float(body.cooldown_sec if body.cooldown_sec is not None else 25.0)
-    safe_cd = max(MIN_SAFE_ADD_COOLDOWN, requested_cd)
-
-    try:
-        cl = get_or_resume_client(uname)
-        target_uid, resolved_label = resolve_single_member_id(cl, raw_member)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"{type(exc).__name__}: {str(exc)[:180]}")
-
-    results = []
-    for idx, tid_str in enumerate(tids):
-        added = False
-        last_err = ""
-        for attempt in range(1, 3):
+        pick = int(context.args[0])
+        songs = context.chat_data.get('spotify_cache', [])
+        if songs and 1 <= pick <= len(songs):
+            song = songs[pick - 1]
+            context.chat_data['spotify_cache'] = []
+            media_url = song.get('media_url')
+            if not media_url:
+                await update.message.reply_text("❌ No download URL for this song.")
+                return
+            song_name = song.get('song') or song.get('title') or 'Unknown'
+            singer = song.get('singers') or song.get('artist') or ''
+            album = song.get('album') or ''
+            duration_raw = song.get('duration', 0)
             try:
-                add_user_to_group_thread(cl, tid_str, target_uid)
-                added = True
-                results.append({
-                    "thread_id": tid_str,
-                    "target_user_id": str(target_uid),
-                    "target_label": resolved_label,
-                    "status": "added",
-                })
-                append_panel_log("ADD_USER", f"Added {resolved_label} to thread {tid_str}")
-                break
-            except Exception as exc:
-                last_err = str(exc)[:140]
-                if attempt < 2:
-                    time.sleep(random.uniform(10.0, 18.0))
-        if not added:
-            results.append({
-                "thread_id": tid_str,
-                "target_user_id": str(target_uid),
-                "target_label": resolved_label,
-                "status": f"failed: {last_err}",
-            })
-            append_panel_log("ADD_USER", f"Failed adding {resolved_label} to {tid_str}: {last_err[:50]}")
-
-        if idx < len(tids) - 1:
-            jitter = random.uniform(0.0, 5.0)
-            time.sleep(safe_cd + jitter)
-
-    ok_count = sum(1 for r in results if r.get("status") == "added")
-    return {
-        "ok": True,
-        "target_user_id": str(target_uid),
-        "target_label": resolved_label,
-        "safety_cooldown_sec": safe_cd,
-        "added_count": ok_count,
-        "total_threads": len(tids),
-        "results": results,
-    }
-
-
-@app.post("/api/groups/invite-links")
-def api_group_invite_links(
-    body: InviteLinksReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    uname = body.username.strip().lstrip("@")
-    tids = parse_thread_ids(body.thread_ids)
-    if not uname or not tids:
-        raise HTTPException(status_code=400, detail="Select or enter at least 1 valid numeric GC thread ID.")
-
+                duration = int(float(duration_raw)) if duration_raw else 0
+            except:
+                duration = 0
+            duration_str = f"{duration//60}:{duration%60:02d}" if duration > 0 else "Live"
+            quality = '320kbps' if song.get('320kbps') == 'true' else 'HQ'
+            image = song.get('image') or ''
+            caption = f"🎵 *{song_name}*\n🎤 {singer}\n💿 {album}\n⏱️ {duration_str}\n📻 {quality} • JioSaavn/Spotify\n━━━━━━━━━━━━━━━━━━━━\n⚡ *𝐃ᴀɴɢᴇʀ ʙ6ᴛ*"
+            status_msg = await update.message.reply_text(f"⏳ Downloading *{song_name}*...")
+            if image:
+                try:
+                    session = await get_http_session()
+                    async with session.get(image, timeout=10) as img_resp:
+                        if img_resp.status == 200:
+                            img_data = await img_resp.read()
+                            await update.message.reply_photo(photo=img_data, caption=caption, parse_mode="Markdown")
+                except:
+                    await update.message.reply_text(caption, parse_mode="Markdown")
+            else:
+                await update.message.reply_text(caption, parse_mode="Markdown")
+            try:
+                session = await get_http_session()
+                async with session.get(media_url, timeout=30) as audio_resp:
+                    if audio_resp.status != 200:
+                        await status_msg.edit_text(f"❌ Download failed: Status {audio_resp.status}")
+                        return
+                    audio_data = await audio_resp.read()
+                with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+                    tmp.write(audio_data)
+                    tmp_path = tmp.name
+                try:
+                    await update.message.reply_audio(audio=open(tmp_path, 'rb'), title=song_name[:100], performer=singer[:100] if singer else "Unknown", duration=int(duration) if duration > 0 else None, caption=f"🎵 *{song_name[:100]}*", parse_mode="Markdown")
+                finally:
+                    try: os.unlink(tmp_path)
+                    except: pass
+            except asyncio.TimeoutError:
+                await status_msg.edit_text("❌ Download timeout. Please try again.")
+                return
+            except Exception as e:
+                await status_msg.edit_text(f"❌ Download error: {e}")
+                return
+            await status_msg.delete()
+            return
+    except ValueError:
+        pass
+    query = ' '.join(context.args)
+    status_msg = await update.message.reply_text(f"🔍 Searching Spotify: *{query}*...")
     try:
-        cl = get_or_resume_client(uname)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        session = await get_http_session()
+        async with session.get(f"{SPOTIFY_API}?query={query}", timeout=15) as resp:
+            if resp.status != 200:
+                await status_msg.edit_text(f"❌ API error: Status {resp.status}")
+                return
+            data = await resp.json()
+        songs = data.get('results', []) or data.get('songs', []) or data.get('data', []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        valid_songs = [s for s in songs if s.get('media_url')][:5]
+        if not valid_songs:
+            await status_msg.edit_text(f"❌ No downloadable songs found: {query}")
+            return
+        context.chat_data['spotify_cache'] = valid_songs
+        msg = f"🎵 *SPOTIFY SEARCH RESULTS*\n━━━━━━━━━━━━━━━━━━━━\n\n"
+        for i, s in enumerate(valid_songs, 1):
+            duration_raw = s.get('duration', 0)
+            try:
+                duration = int(float(duration_raw)) if duration_raw else 0
+            except:
+                duration = 0
+            dur_str = f"{duration//60}:{duration%60:02d}" if duration > 0 else ""
+            song_title = s.get('song') or s.get('title') or 'Unknown'
+            song_singer = s.get('singers') or s.get('artist') or '—'
+            song_album = s.get('album') or '—'
+            msg += f"*{i}.* 🎵 {song_title[:40]}\n   🎤 {song_singer[:30]}\n   💿 {song_album[:30]}{f' • ⏱️ {dur_str}' if dur_str else ''}\n\n"
+        msg += f"━━━━━━━━━━━━━━━━━━━━\n📋 Reply with: {CMD_PREFIX}spotify [1-{len(valid_songs)}]"
+        await status_msg.edit_text(msg, parse_mode="Markdown")
+    except aiohttp.ClientError as e:
+        await status_msg.edit_text(f"❌ Network error: {str(e)}")
+    except asyncio.TimeoutError:
+        await status_msg.edit_text("❌ Request timeout. Please try again.")
+    except json.JSONDecodeError:
+        await status_msg.edit_text("❌ Invalid response from API")
+    except Exception as e:
+        logger.error(f"Spotify error: {e}")
+        await status_msg.edit_text(f"❌ Error: {str(e)}")
 
-    results = []
-    for idx, tid_str in enumerate(tids):
-        results.append(extract_group_invite_link(cl, tid_str))
-        if idx < len(tids) - 1:
-            time.sleep(random.uniform(1.5, 3.0))
-
-    return {"ok": True, "results": results}
-
-
-@app.post("/api/tasks/start")
-def api_start_task(
-    body: StartTaskReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    target = body.target_name.strip()
-    tids = parse_thread_ids(body.thread_ids)
-    speed = (body.speed_mode or "slow").strip().lower()
-    use_nc = bool(True if body.use_nc is None else body.use_nc)
-    if speed not in ("slow", "fast"):
-        raise HTTPException(status_code=400, detail="speed_mode must be 'slow' or 'fast'.")
-    if not target or not tids:
-        raise HTTPException(status_code=400, detail="Target name and at least 1 valid numeric thread ID required.")
-
+async def download_youtube_audio(update, context, url):
+    status_msg = await update.message.reply_text("⏳ Downloading audio...")
+    ydl_opts = {
+        'format': 'bestaudio/best',
+        'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '192'}],
+        'quiet': True, 'no_warnings': True, 'extract_flat': False,
+    }
     try:
-        cl, sid, ua, label = _resolve_sender_auth(body.username, body.ws_uid, body.session_id)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ydl_opts['outtmpl'] = f"{tmpdir}/%(title)s.%(ext)s"
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                filename = ydl.prepare_filename(info)
+                if not os.path.exists(filename):
+                    for ext in ['.mp3', '.webm', '.m4a']:
+                        alt = filename.rsplit('.', 1)[0] + ext
+                        if os.path.exists(alt):
+                            filename = alt
+                            break
+                if os.path.exists(filename):
+                    title = info.get('title', 'Audio')[:100]
+                    uploader = info.get('uploader', 'YouTube')[:100]
+                    duration = info.get('duration')
+                    await update.message.reply_audio(audio=open(filename, 'rb'), title=title, performer=uploader, duration=duration, caption=f"🎵 *{title}*", parse_mode="Markdown")
+                    await status_msg.delete()
+                else:
+                    await status_msg.edit_text("❌ Failed to download audio")
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Error: {str(e)}")
 
-    task_id = f"T{uuid.uuid4().hex[:6].upper()}"
-    with tasks_lock:
-        active_tasks[task_id] = {
-            "client": cl,
-            "session_id": sid,
-            "ua": ua,
-            "username": label,
-            "thread_ids": tids,
-            "target_name": target,
-            "speed_mode": speed,
-            "use_nc": use_nc,
-            "running": True,
-            "msg_count": 0,
-            "last_event": f"Queued ({speed}, {'with NC' if use_nc else 'no NC'})",
-            "last_update": datetime.now().strftime("%H:%M:%S"),
-        }
-
-    threading.Thread(target=worker_loop, args=(task_id,), daemon=True).start()
-    return {"ok": True, "task_id": task_id, "speed_mode": speed, "use_nc": use_nc, "thread_ids": tids}
-
-
-@app.post("/api/tasks/{task_id}/stop")
-def api_stop_task(
-    task_id: str,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    set_task_running(task_id, False)
-    return {"ok": True, "task_id": task_id}
-
-
-@app.delete("/api/tasks/{task_id}")
-def api_delete_task(
-    task_id: str,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    with tasks_lock:
-        task = active_tasks.get(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail="Task not found.")
-        if task.get("running"):
-            raise HTTPException(status_code=400, detail="Stop the task before removing it.")
-        del active_tasks[task_id]
-    append_panel_log("TASK", f"Removed stopped task {task_id}")
-    return {"ok": True, "removed": task_id}
-
-
-@app.post("/api/multi-gc/start")
-def api_start_multi_gc(
-    body: StartMultiGcReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    tids = parse_thread_ids(body.thread_ids)
-    target = (body.target_name or "").strip()
-    custom_text = (body.custom_text or "").strip()
-    nc_text = (body.nc_text or "").strip()
-    speed = (body.speed_mode or "slow").strip().lower()
-    use_nc = bool(True if body.use_nc is None else body.use_nc)
-
-    if speed not in ("slow", "fast"):
-        raise HTTPException(status_code=400, detail="speed_mode must be 'slow' or 'fast'.")
-    if len(tids) < 1:
-        raise HTTPException(status_code=400, detail="Select or enter at least 1 valid numeric GC thread ID.")
-    if not target and not custom_text:
-        raise HTTPException(status_code=400, detail="Enter a target name or custom text to send.")
-
+async def cmd_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        await update.message.reply_text(f"📋 Usage: {CMD_PREFIX}yt <song name>")
+        return
     try:
-        cl, sid, ua, label = _resolve_sender_auth(body.username, body.ws_uid, body.session_id)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-    job_id = f"M{uuid.uuid4().hex[:6].upper()}"
-    with tasks_lock:
-        multi_gc_jobs[job_id] = {
-            "job_id": job_id,
-            "client": cl,
-            "session_id": sid,
-            "ua": ua,
-            "label": label,
-            "thread_ids": tids,
-            "target_name": target or custom_text[:30],
-            "custom_text": custom_text,
-            "nc_text": nc_text,
-            "speed_mode": speed,
-            "use_nc": use_nc,
-            "running": True,
-            "msg_count": 0,
-            "rename_count": 0,
-            "last_event": f"Queued ({len(tids)} GCs, {speed}, {'with NC' if use_nc else 'no NC'})",
-            "last_update": datetime.now().strftime("%H:%M:%S"),
-        }
-
-    threading.Thread(target=multi_gc_loop, args=(job_id,), daemon=True).start()
-    return {"ok": True, "job_id": job_id, "thread_ids": tids, "speed_mode": speed, "use_nc": use_nc}
-
-
-@app.post("/api/multi-gc/{job_id}/stop")
-def api_stop_multi_gc(
-    job_id: str,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
-    set_multi_gc_running(job_id, False)
-    return {"ok": True, "job_id": job_id}
-
-
-@app.post("/api/tasks/stop-all")
-def api_stop_all(x_panel_token: Optional[str] = Header(default=None), token: Optional[str] = None):
-    verify_auth(x_panel_token, token)
-    with tasks_lock:
-        for info in active_tasks.values():
-            info["running"] = False
-        for job in multi_gc_jobs.values():
-            job["running"] = False
-        for job in group_creator_jobs.values():
-            job["running"] = False
-    with ws_lock:
-        ws_workers = list(ws_sessions.values())
-    for w in ws_workers:
-        w.data["auto_start"] = False
-        threading.Thread(target=w.stop, daemon=True).start()
-    save_ws_sessions_disk()
-    append_panel_log("SYS", "Stop-all executed")
-    return {"ok": True}
-
-
-@app.post("/api/template")
-def api_set_template(
-    body: TemplateReq,
-    x_panel_token: Optional[str] = Header(default=None),
-    token: Optional[str] = None,
-):
-    verify_auth(x_panel_token, token)
+        pick = int(context.args[0])
+        videos = context.chat_data.get('yt_cache', [])
+        if videos and 1 <= pick <= len(videos):
+            url = videos[pick-1]['url']
+            context.chat_data['yt_cache'] = []
+            await download_youtube_audio(update, context, url)
+            return
+    except ValueError:
+        pass
+    query = ' '.join(context.args)
+    status_msg = await update.message.reply_text(f"🔍 Searching YouTube: *{query}*...")
+    ydl_opts = {'quiet': True, 'no_warnings': True, 'extract_flat': True, 'playlistend': 5}
     try:
-        set_active_template(body.template, body.group_title_template)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    append_panel_log("TPL", "Updated message / group title templates")
-    return {
-        "ok": True,
-        "template": get_active_single_line_template(),
-        "group_title_template": get_active_group_title_template(),
-    }
-
-
-@app.post("/api/template/reset")
-def api_reset_template(x_panel_token: Optional[str] = Header(default=None), token: Optional[str] = None):
-    verify_auth(x_panel_token, token)
-    reset_active_template()
-    append_panel_log("TPL", "Reset templates to defaults")
-    return {
-        "ok": True,
-        "template": get_active_single_line_template(),
-        "group_title_template": get_active_group_title_template(),
-    }
-
-
-# ======================== WEB UI ========================
-
-HTML_PAGE = """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ρ 𝕣 ꪜ 𝕣 अब्बू ☽ · IG Web Controller</title>
-  <style>
-    :root {
-      --bg: #0b0d14;
-      --card: #151923;
-      --border: #272e3f;
-      --text: #eef2ff;
-      --muted: #94a3b8;
-      --accent: #3b82f6;
-      --green: #22c55e;
-      --red: #ef4444;
-      --amber: #f59e0b;
-    }
-    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
-    .wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 16px; }
-
-    @keyframes rgbShift {
-      0% { background-position: 0% 50%; }
-      50% { background-position: 100% 50%; }
-      100% { background-position: 0% 50%; }
-    }
-    @keyframes pulseGlow {
-      0%, 100% {
-        box-shadow: 0 0 22px rgba(236, 72, 153, 0.35), 0 0 42px rgba(59, 130, 246, 0.25);
-        transform: translateY(0px);
-      }
-      50% {
-        box-shadow: 0 0 30px rgba(34, 211, 238, 0.45), 0 0 54px rgba(168, 85, 247, 0.35);
-        transform: translateY(-1px);
-      }
-    }
-
-    .hero-banner {
-      position: relative;
-      border-radius: 16px;
-      padding: 2px;
-      background: linear-gradient(120deg, #ff2a85, #ff8a00, #ffd600, #00f5a0, #00d9f5, #8b5cf6, #ff2a85);
-      background-size: 300% 300%;
-      animation: rgbShift 6s ease infinite, pulseGlow 3.2s ease-in-out infinite;
-    }
-    .hero-banner-inner {
-      background: radial-gradient(circle at 20% 20%, rgba(236, 72, 153, 0.22), transparent 45%),
-                  radial-gradient(circle at 80% 30%, rgba(34, 211, 238, 0.22), transparent 45%),
-                  radial-gradient(circle at 50% 90%, rgba(168, 85, 247, 0.24), transparent 55%),
-                  #0e111b;
-      border-radius: 14px;
-      padding: 24px 20px;
-      text-align: center;
-    }
-    .hero-banner-text {
-      font-size: clamp(2rem, 5vw, 3.25rem);
-      font-weight: 900;
-      letter-spacing: 0.05em;
-      line-height: 1.2;
-      background: linear-gradient(90deg, #ff4ecd, #ffbe0b, #00f5d4, #4cc9f0, #c77dff, #ff4ecd);
-      background-size: 250% 250%;
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
-      animation: rgbShift 5s linear infinite;
-      filter: drop-shadow(0 0 14px rgba(236, 72, 153, 0.35));
-      word-break: break-word;
-    }
-
-    .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-    h1, h2, h3 { margin: 0 0 10px; }
-    h1 { font-size: 1.35rem; }
-    h2 { font-size: 1.05rem; }
-    label { display: block; font-size: 0.85rem; color: var(--muted); margin: 10px 0 4px; }
-    input, select, textarea {
-      width: 100%; background: #0d1017; color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 9px 11px; font-size: 0.92rem;
-    }
-    button {
-      background: linear-gradient(135deg, #3b82f6, #8b5cf6); color: #fff; border: 0; border-radius: 8px;
-      padding: 8px 12px; font-weight: 600; cursor: pointer; font-size: 0.85rem;
-    }
-    button:hover { opacity: 0.92; }
-    button.secondary { background: #242b3d; color: var(--text); }
-    button.picked { background: linear-gradient(135deg, #ec4899, #8b5cf6); border: 1px solid #f472b6; color: #fff; }
-    button.danger { background: var(--red); }
-    button.warn { background: var(--amber); color: #111; }
-    .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
-    .two-col-inline { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .picker-box { display: flex; flex-direction: column; gap: 6px; max-height: 200px; overflow-y: auto; margin-top: 8px; }
-    .pick-btn { width: 100%; text-align: left; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .tid-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.76rem; opacity: 0.85; word-break: break-all; }
-    .logs-box {
-      background: #090c12;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
-      height: 260px;
-      overflow-y: auto;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.78rem;
-      line-height: 1.45;
-      color: #cbd5e1;
-      white-space: pre-wrap;
-      word-break: break-word;
-      margin-top: 10px;
-    }
-    .log-line { padding: 2px 0; border-bottom: 1px solid rgba(39, 46, 63, 0.45); }
-    .log-line:last-child { border-bottom: 0; }
-    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
-    .on { background: rgba(34,197,94,0.16); color: var(--green); }
-    .off { background: rgba(239,68,68,0.16); color: var(--red); }
-    .speed-badge { background: rgba(59,130,246,0.16); color: #93c5fd; }
-    .nc-badge { background: rgba(245,158,11,0.16); color: #fcd34d; }
-    .muted { color: var(--muted); font-size: 0.85rem; }
-    .list-item { border-top: 1px solid var(--border); padding: 10px 0; display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
-    .list-item:first-child { border-top: 0; }
-    .link-box { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; max-height: 200px; overflow-y: auto; }
-    .link-row { background: #0d1017; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 0.82rem; }
-    details { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 10px; }
-    summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; }
-    .toast { position: fixed; bottom: 18px; right: 18px; background: #1f2937; border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; display: none; z-index: 50; max-width: 420px; }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="hero-banner">
-      <div class="hero-banner-inner">
-        <div class="hero-banner-text">ρ 𝕣 ꪜ 𝕣 अब्बू ☽</div>
-      </div>
-    </div>
-
-    <div class="top">
-      <div>
-        <h1>Instagram Automation Web Panel</h1>
-        <div class="muted" id="statsBar">Loading stats...</div>
-      </div>
-      <div class="row" style="margin:0;">
-        <input id="tokenInput" type="password" placeholder="Panel Token (if set)" style="width:190px;" />
-        <button class="secondary" onclick="saveToken()">Save Token</button>
-        <button class="danger" onclick="stopAll()">Stop All</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>All Running Tasks</h2>
-      <div class="muted" id="allRunningSummary">Unified live view of all currently running tasks across all modules.</div>
-      <div id="allRunningTasksList" class="muted" style="margin-top:8px;">No running tasks right now.</div>
-    </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <h2>1. Login (Username & Password)</h2>
-        <label>Instagram Username</label>
-        <input id="igUser" placeholder="Instagram username" />
-        <label>Instagram Password</label>
-        <input id="igPass" type="password" placeholder="Instagram password" />
-        <div id="tfaBox" style="display:none;">
-          <label>6-Digit 2FA Code</label>
-          <input id="ig2fa" placeholder="6-digit 2FA code" />
-        </div>
-        <div class="row"><button onclick="loginPassword()">Login with Password</button></div>
-
-        <details>
-          <summary>Fallback: Login via Session ID</summary>
-          <label>Session ID Cookie</label>
-          <input id="sidInput" type="password" placeholder="Paste sessionid cookie value" />
-          <div class="row"><button class="secondary" onclick="loginSession()">Login with Session ID</button></div>
-        </details>
-
-        <h3 style="margin-top:16px; font-size:0.95rem;">Saved Accounts</h3>
-        <div id="accountsList" class="muted">None yet.</div>
-      </div>
-
-      <div class="card">
-        <h2>2. Start Task & GC / Chat Fetcher</h2>
-        <label>Login Source (WS Session or Saved Account)</label>
-        <select id="taskAccount" onchange="syncAccountSelectors(this.value)"></select>
-
-        <div class="row">
-          <button class="secondary" onclick="fetchThreads(true)">Fetch GC List</button>
-          <button class="secondary" onclick="fetchThreads(false)">Fetch All Chats</button>
-          <button class="secondary" onclick="selectAllLoaded(true)">Select All</button>
-          <button class="secondary" onclick="selectAllLoaded(false)">Clear</button>
-          <span class="muted" id="threadStatus"></span>
-        </div>
-
-        <div id="threadPicker" class="picker-box"></div>
-
-        <label>Thread IDs (pick from GC list above or paste comma-separated IDs)</label>
-        <input id="threadIdsInput" type="text" placeholder="Fetched GCs appear above, or paste numeric Thread IDs" />
-
-        <label>Target Name ({TARGET})</label>
-        <input id="targetInput" placeholder="Enter target name" />
-
-        <div class="two-col-inline">
-          <div>
-            <label>Message Speed</label>
-            <select id="speedMode">
-              <option value="slow" selected>Slow (50–60s)</option>
-              <option value="fast">Fast (8–10s)</option>
-            </select>
-          </div>
-          <div>
-            <label>Name Change (NC) Mode</label>
-            <select id="ncMode">
-              <option value="true" selected>With NC</option>
-              <option value="false">Without NC</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="row"><button onclick="startTask()">Start Task</button></div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>3. Multi-GC Text + NC Sender (Separate Feature)</h2>
-      <div class="muted">Sends text to each selected/entered GC, then optionally changes that GC's name (With NC / Without NC) before moving to the next GC. Uses the same WS login session.</div>
-
-      <div class="grid-2" style="margin-top:8px;">
-        <div>
-          <label>WS Session / Login</label>
-          <select id="mgcLoginSelect"></select>
-
-          <label>Target Name ({TARGET}) or Custom Text</label>
-          <input id="mgcTargetInput" placeholder="Target name for template (or leave blank if using custom text)" />
-
-          <label>Custom Message Text (optional — uses template if blank)</label>
-          <input id="mgcCustomText" placeholder="Optional custom message text" />
-        </div>
-        <div>
-          <label>GC Thread IDs (uses Selected Thread IDs above if left blank)</label>
-          <input id="mgcThreadIdsInput" placeholder="Leave blank to use Selected Thread IDs, or paste comma-separated GC IDs" />
-
-          <div class="two-col-inline">
-            <div>
-              <label>Speed Mode</label>
-              <select id="mgcSpeedMode">
-                <option value="fast" selected>Fast (8–10s)</option>
-                <option value="slow">Slow (50–60s)</option>
-              </select>
-            </div>
-            <div>
-              <label>NC Option</label>
-              <select id="mgcNcMode">
-                <option value="true" selected>With NC (send text then rename GC)</option>
-                <option value="false">Without NC (send text only)</option>
-              </select>
-            </div>
-          </div>
-
-          <label>New GC Name Text (optional — defaults to Group Name Template / Target)</label>
-          <input id="mgcNcText" placeholder="Optional GC name after sending text" />
-        </div>
-      </div>
-
-      <div class="row">
-        <button onclick="startMultiGc()">Start Multi-GC Sender</button>
-        <button class="secondary" onclick="fillMultiGcFromSelected()">Copy Selected GCs</button>
-      </div>
-
-      <div id="multiGcJobsList" class="muted" style="margin-top:10px;">No Multi-GC sender jobs yet.</div>
-    </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <h2>4. Group Chat Creator (With Cooldowns)</h2>
-        <div class="muted">Enter at least <strong>2 usernames</strong>. Resolves usernames to IDs and creates groups with cooldowns.</div>
-        <label>Account</label>
-        <select id="gcCreatorAccount"></select>
-
-        <label>Usernames to Add (comma-separated, at least 2)</label>
-        <input id="gcCreateUsernames" type="text" placeholder="e.g. @user_one, @user_two, user_three" />
-
-        <div class="two-col-inline">
-          <div>
-            <label>Number of Groups to Create</label>
-            <input id="gcCreateCount" type="number" min="1" max="50" value="3" />
-          </div>
-          <div>
-            <label>Target Name ({TARGET})</label>
-            <input id="gcCreateTarget" placeholder="Optional target name" />
-          </div>
-        </div>
-
-        <label>Group Title Template</label>
-        <input id="gcCreateTitle" type="text" placeholder="{TARGET} #{N}" />
-
-        <div class="two-col-inline">
-          <div>
-            <label>Min Cooldown (sec)</label>
-            <input id="gcMinCd" type="number" min="10" value="25" />
-          </div>
-          <div>
-            <label>Max Cooldown (sec)</label>
-            <input id="gcMaxCd" type="number" min="10" value="45" />
-          </div>
-        </div>
-
-        <label>Initial Message After Creation</label>
-        <select id="gcSendPing">
-          <option value="true" selected>Send welcome ping so GC appears in inbox</option>
-          <option value="false">Do not send initial message</option>
-        </select>
-
-        <div class="row">
-          <button onclick="startGroupCreator()">Start Creating Groups</button>
-          <button class="secondary" onclick="useCreatedIdsForTask()">Use Created IDs in Task</button>
-        </div>
-
-        <div id="creatorJobsList" class="muted" style="margin-top:10px;">No group creation jobs yet.</div>
-      </div>
-
-      <div class="card">
-        <h2>5. Mobile Group Invite Link Extractor</h2>
-        <div class="muted">Extracts mobile invite links for the selected/entered group IDs above.</div>
-        <label>Account</label>
-        <select id="inviteAccount"></select>
-
-        <label>Group Thread IDs to Extract (uses Selected Thread IDs if left blank)</label>
-        <input id="inviteThreadIds" type="text" placeholder="Leave blank to use Selected Thread IDs" />
-
-        <div class="row">
-          <button onclick="extractInviteLinks()">Extract Invite Links</button>
-          <button class="secondary" onclick="copyExtractedLinks()">Copy Links</button>
-        </div>
-
-        <div id="inviteLinksResult" class="link-box">
-          <div class="muted">No invite links extracted yet.</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>6. WebSocket Multi-Sender (igrapiweb)</h2>
-      <div class="muted" id="wsMetaBar">Separate WebSocket worker engine (socket pool, live socket scaling, dgw/iris fallback, rotation, auto-recycle & health checks).</div>
-
-      <div class="grid-2" style="margin-top:10px;">
-        <div>
-          <label>Session Name</label>
-          <input id="wsSessionName" placeholder="e.g. ws_acc_1" />
-          <label>Instagram Session ID</label>
-          <input id="wsSessionId" type="password" placeholder="sessionid value" />
-          <label>GC Name Text</label>
-          <input id="wsGcName" placeholder="Group rename text" />
-          <label>Message Text</label>
-          <input id="wsMsgText" placeholder="Message body text" />
-        </div>
-        <div>
-          <div class="two-col-inline">
-            <div>
-              <label>Thread ID (numeric)</label>
-              <input id="wsThreadId" placeholder="Primary numeric thread ID" />
-            </div>
-            <div>
-              <label>Sockets (1–10, live changeable)</label>
-              <input id="wsSocketPool" type="number" min="1" max="10" value="1" />
-            </div>
-          </div>
-          <label>Extra Thread IDs (optional comma-separated, processed one-by-one)</label>
-          <input id="wsThreadIds" placeholder="Leave blank to use Thread ID above" />
-          <div class="two-col-inline">
-            <div>
-              <label>Msg Min Delay (s)</label>
-              <input id="wsDelayMin" type="number" step="0.01" min="0.01" value="0.1" />
-            </div>
-            <div>
-              <label>Msg Max Delay (s)</label>
-              <input id="wsDelayMax" type="number" step="0.01" min="0.01" value="0.2" />
-            </div>
-          </div>
-          <div class="two-col-inline">
-            <div>
-              <label>Rename Min Delay (s)</label>
-              <input id="wsRenameMin" type="number" step="0.5" min="1" value="5" />
-            </div>
-            <div>
-              <label>Rename Max Delay (s)</label>
-              <input id="wsRenameMax" type="number" step="0.5" min="1" value="15" />
-            </div>
-          </div>
-          <div class="row">
-            <button onclick="addWsSession()">Add & Start WS Session</button>
-          </div>
-        </div>
-      </div>
-
-      <div id="wsSessionsList" class="muted" style="margin-top:12px;">No WebSocket sessions yet.</div>
-    </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <h2>7. Active Tasks</h2>
-        <div id="tasksList" class="muted">No tasks yet.</div>
-      </div>
-
-      <div class="card">
-        <h2>8. Message & Group Rename Templates</h2>
-        <div class="muted">Enter <strong>one line</strong> using <code>{TARGET}</code>. Picks a random emoji formatted as <code>&lt;😎&gt;</code> on each of the 11 lines.</div>
-        <label>Single Line Message Template</label>
-        <input id="templateLineInput" type="text" placeholder="<{TARGET}> Kɪ Mᴀᴀ Mᴏᴛɪ !< Gᴀɴᴅ Wᴀʟɪ> Rᴀɴᴅ!> <😎>" />
-
-        <label>Group Name Template (when NC is ON, uses <code>{TARGET}</code> + <code>&lt;⚡️&gt;</code>)</label>
-        <input id="groupTitleInput" type="text" placeholder="{TARGET} <⚡️>" />
-
-        <div class="row">
-          <button onclick="saveTemplate()">Save Templates</button>
-          <button class="warn" onclick="resetTemplate()">Reset Defaults</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>9. Add User to Selected Group (With Safety Cooldown)</h2>
-      <div class="muted">Adds a specific user (numeric IG ID or <code>@username</code>) to selected group threads with a minimum <strong>20s safety cooldown</strong> between groups.</div>
-      <div class="grid-2" style="margin-top:8px;">
-        <div>
-          <label>Account</label>
-          <select id="addMemberAccount"></select>
-
-          <label>User ID or @Username to Add</label>
-          <input id="addMemberInput" type="text" placeholder="e.g. 1234567890 or @username" />
-        </div>
-        <div>
-          <label>Target Group Thread IDs (uses Selected Thread IDs if left blank)</label>
-          <input id="addMemberThreadIds" type="text" placeholder="Leave blank to use Selected Thread IDs" />
-
-          <label>Safety Cooldown Between Groups (sec, min 20s)</label>
-          <input id="addMemberCooldown" type="number" min="20" step="1" value="25" />
-        </div>
-      </div>
-      <div class="row">
-        <button onclick="addUserToSelectedGroups()">Add to Selected Group(s)</button>
-      </div>
-      <div id="addMemberResult" class="link-box">
-        <div class="muted">No member-add actions run yet.</div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="top" style="margin-bottom:4px;">
-        <div>
-          <h2 style="margin:0;">10. System & Activity Logs</h2>
-          <div class="muted" id="logsCountBar">Showing latest panel events and errors.</div>
-        </div>
-        <div class="row" style="margin:0;">
-          <button class="secondary" onclick="refreshState()">Refresh Logs</button>
-          <button class="danger" onclick="clearLogs()">Delete Logs</button>
-        </div>
-      </div>
-      <div id="panelLogsBox" class="logs-box">No logs recorded yet.</div>
-    </div>
-  </div>
-
-  <div class="toast" id="toast"></div>
-
-  <script>
-    const TOKEN_KEY = "ig_panel_token";
-    document.getElementById("tokenInput").value = localStorage.getItem(TOKEN_KEY) || "";
-    let loadedThreads = [];
-    let latestCreatedIds = [];
-    let latestExtractedLinks = [];
-
-    function showToast(msg, err = false) {
-      const el = document.getElementById("toast");
-      el.textContent = msg;
-      el.style.borderColor = err ? "#ef4444" : "#22c55e";
-      el.style.display = "block";
-      clearTimeout(window._t);
-      window._t = setTimeout(() => { el.style.display = "none"; }, 4500);
-    }
-
-    function saveToken() {
-      localStorage.setItem(TOKEN_KEY, document.getElementById("tokenInput").value.trim());
-      showToast("Token saved");
-      refreshState();
-    }
-
-    async function api(path, method = "GET", body = null, timeoutMs = 15000) {
-      const tok = localStorage.getItem(TOKEN_KEY) || "";
-      const headers = { "Content-Type": "application/json" };
-      if (tok) headers["X-Panel-Token"] = tok;
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-      let res;
-      try {
-        res = await fetch(path, {
-          method,
-          headers,
-          body: body ? JSON.stringify(body) : null,
-          signal: ctrl.signal,
-        });
-      } finally {
-        clearTimeout(timer);
-      }
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok && res.status !== 202) {
-        throw new Error(data.detail || `Request failed (${res.status})`);
-      }
-      return { status: res.status, data };
-    }
-
-    function parseSelectedLogin(rawVal) {
-      const v = String(rawVal || "").trim();
-      if (v.startsWith("ws:")) return { ws_uid: v.slice(3), username: null };
-      if (v.startsWith("ig:")) return { ws_uid: null, username: v.slice(3) };
-      return { ws_uid: null, username: v || null };
-    }
-
-    function syncAccountSelectors(val) {
-      if (!val) return;
-      const parsed = parseSelectedLogin(val);
-      if (parsed.username) {
-        for (const id of ["gcCreatorAccount", "inviteAccount", "addMemberAccount"]) {
-          const el = document.getElementById(id);
-          if (el && Array.from(el.options).some(o => o.value === parsed.username)) {
-            el.value = parsed.username;
-          }
-        }
-      }
-      const mgcSel = document.getElementById("mgcLoginSelect");
-      if (mgcSel && Array.from(mgcSel.options).some(o => o.value === val)) {
-        mgcSel.value = val;
-      }
-    }
-
-    function parseThreadStringList(rawStr) {
-      return String(rawStr || "")
-        .split(",")
-        .map(s => s.trim())
-        .filter(s => /^\\d+$/.test(s));
-    }
-
-    function getSelectedThreadStrings() {
-      return parseThreadStringList(document.getElementById("threadIdsInput").value);
-    }
-
-    function renderThreadPicker() {
-      const selected = new Set(getSelectedThreadStrings());
-      const picker = document.getElementById("threadPicker");
-      if (!loadedThreads.length) {
-        picker.innerHTML = "";
-        return;
-      }
-      picker.innerHTML = loadedThreads.map(t => {
-        const idStr = String(t.id);
-        const isPicked = selected.has(idStr);
-        return `<button type="button" class="pick-btn ${isPicked ? "picked" : "secondary"}" onclick="toggleThreadId('${idStr}')">
-          <span>${isPicked ? "✅" : "⬜"} ${escapeHtml(t.label)}</span>
-          <span class="tid-mono">${escapeHtml(idStr)}</span>
-        </button>`;
-      }).join("");
-    }
-
-    function escapeHtml(s) {
-      return String(s || "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
-    }
-
-    function toggleThreadId(idStr) {
-      const cleanId = String(idStr).trim();
-      const input = document.getElementById("threadIdsInput");
-      const list = getSelectedThreadStrings();
-      const idx = list.indexOf(cleanId);
-      if (idx >= 0) list.splice(idx, 1);
-      else list.push(cleanId);
-      input.value = list.join(", ");
-      renderThreadPicker();
-    }
-
-    function selectAllLoaded(selectAll) {
-      if (!loadedThreads.length) return showToast("Fetch GCs/chats first", true);
-      document.getElementById("threadIdsInput").value = selectAll
-        ? loadedThreads.map(t => String(t.id).trim()).filter(s => /^\\d+$/.test(s)).join(", ")
-        : "";
-      renderThreadPicker();
-    }
-
-    let isRefreshing = false;
-    async function refreshState() {
-      if (isRefreshing) return;
-      isRefreshing = true;
-      try {
-        const { data } = await api("/api/state");
-        const s = data.stats;
-        document.getElementById("statsBar").textContent =
-          `CPU ${s.cpu_percent}% · RAM ${s.ram_percent}% (${s.ram_used_gb}/${s.ram_total_gb} GB) · RSS ${s.rss_mb} MB · Sent ${data.global_messages_sent} · Uptime ${data.uptime}`;
-
-        document.getElementById("wsMetaBar").textContent =
-          `igrapiweb: ${data.igrapiweb_available ? "Available" : "Not Installed"} · Default Pool Size: ${data.ws_socket_pool} · WS-only recycle active`;
-
-        const accs = Object.keys(data.accounts || {});
-        const wsList = data.ws_sessions || [];
-        const mgcJobs = data.multi_gc_jobs || [];
-        const cJobs = data.group_creator_jobs || [];
-        const stdTasks = data.tasks || [];
-
-        const runningItems = [];
-        for (const t of stdTasks) {
-          if (t.running) {
-            runningItems.push({
-              kind: "Task",
-              id: t.task_id,
-              title: `${escapeHtml(t.username || "")} → <strong>${escapeHtml(t.target_name || "")}</strong>`,
-              meta: `Threads: ${(t.thread_ids || []).length} · Sent: ${t.msg_count || 0} · ${escapeHtml(t.last_event || "")} (${escapeHtml(t.last_update || "")})`,
-              stopHtml: `<button class="danger" onclick="stopTask('${escapeHtml(t.task_id)}')">Stop</button>`,
-            });
-          }
-        }
-        for (const j of mgcJobs) {
-          if (j.running) {
-            runningItems.push({
-              kind: "Multi-GC",
-              id: j.job_id,
-              title: `${escapeHtml(j.label || "")} · <strong>${escapeHtml(j.target_name || "")}</strong>`,
-              meta: `GCs: ${(j.thread_ids || []).length} · Sent: ${j.msg_count || 0} · NC: ${j.rename_count || 0} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})`,
-              stopHtml: `<button class="danger" onclick="stopMultiGc('${escapeHtml(j.job_id)}')">Stop</button>`,
-            });
-          }
-        }
-        for (const j of cJobs) {
-          if (j.running) {
-            runningItems.push({
-              kind: "Creator",
-              id: j.job_id,
-              title: `@${escapeHtml(j.username || "")} · <strong>${j.created_count || 0}/${j.count || 0}</strong> created`,
-              meta: `${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})`,
-              stopHtml: `<button class="danger" onclick="stopGroupCreator('${escapeHtml(j.job_id)}')">Stop</button>`,
-            });
-          }
-        }
-        for (const w of wsList) {
-          const wst = w.stats || {};
-          if (wst.status === "live") {
-            runningItems.push({
-              kind: "WS",
-              id: w.session_name || w.uid,
-              title: `<strong>${escapeHtml(w.session_name || "")}</strong> · Thread <span class="tid-mono">${escapeHtml(w.thread_id || "")}</span>`,
-              meta: `Sockets: ${wst.sockets_live || 0}/${wst.sockets_total || 0} · Sent: ${wst.sent || 0} · Renames: ${wst.renames || 0}`,
-              stopHtml: `<button class="danger" onclick="wsAction('${escapeHtml(w.uid)}', 'stop')">Stop</button>`,
-            });
-          }
-        }
-
-        const runBox = document.getElementById("allRunningTasksList");
-        const runSummary = document.getElementById("allRunningSummary");
-        runSummary.textContent = `Currently running: ${runningItems.length} active item(s) across all sections.`;
-        if (!runningItems.length) {
-          runBox.innerHTML = `<div class="muted">No running tasks right now.</div>`;
-        } else {
-          runBox.innerHTML = runningItems.map(item => `
-            <div class="list-item">
-              <div>
-                <div><span class="badge on">RUNNING</span> <span class="badge speed-badge">${escapeHtml(item.kind)}</span> <strong>${escapeHtml(item.id)}</strong> · ${item.title}</div>
-                <div class="muted">${item.meta}</div>
-              </div>
-              ${item.stopHtml}
-            </div>
-          `).join("");
-        }
-
-        const loginOptions = [];
-        for (const w of wsList) {
-          loginOptions.push({ val: `ws:${w.uid}`, text: `WS: ${w.session_name}` });
-        }
-        for (const u of accs) {
-          loginOptions.push({ val: `ig:${u}`, text: `@${u} (saved)` });
-        }
-
-        for (const id of ["taskAccount", "mgcLoginSelect"]) {
-          const sel = document.getElementById(id);
-          const prev = sel.value;
-          sel.innerHTML = loginOptions.map(o => `<option value="${escapeHtml(o.val)}">${escapeHtml(o.text)}</option>`).join("");
-          if (loginOptions.some(o => o.val === prev)) sel.value = prev;
-        }
-
-        for (const id of ["gcCreatorAccount", "inviteAccount", "addMemberAccount"]) {
-          const sel = document.getElementById(id);
-          const prev = sel.value;
-          sel.innerHTML = accs.map(u => `<option value="${escapeHtml(u)}">@${escapeHtml(u)}</option>`).join("");
-          if (accs.includes(prev)) sel.value = prev;
-        }
-
-        const accBox = document.getElementById("accountsList");
-        if (!accs.length) {
-          accBox.innerHTML = `<div class="muted">No saved accounts yet.</div>`;
-        } else {
-          accBox.innerHTML = accs.map(u => {
-            const m = data.accounts[u];
-            return `<div class="list-item">
-              <div><strong>@${escapeHtml(u)}</strong> <span class="muted">(${escapeHtml(m.auth_method || "saved")})</span></div>
-              <button class="secondary" onclick="deleteAccount('${escapeHtml(u)}')">Remove</button>
-            </div>`;
-          }).join("");
-        }
-
-        const mgcBox = document.getElementById("multiGcJobsList");
-        if (!mgcJobs.length) {
-          mgcBox.innerHTML = `<div class="muted">No Multi-GC sender jobs yet.</div>`;
-        } else {
-          mgcBox.innerHTML = mgcJobs.map(j => `
-            <div class="list-item">
-              <div>
-                <div><strong>${escapeHtml(j.job_id)}</strong> · ${escapeHtml(j.label)} · <strong>${escapeHtml(j.target_name)}</strong>
-                  <span class="badge ${j.running ? "on" : "off"}">${j.running ? "RUNNING" : "STOPPED"}</span>
-                  <span class="badge speed-badge">${escapeHtml((j.speed_mode || "slow").toUpperCase())}</span>
-                  <span class="badge nc-badge">${j.use_nc ? "WITH NC" : "NO NC"}</span>
-                </div>
-                <div class="muted">GCs: ${(j.thread_ids || []).length} · Sent: ${j.msg_count} · NC: ${j.rename_count} · ${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
-              </div>
-              ${j.running ? `<button class="danger" onclick="stopMultiGc('${escapeHtml(j.job_id)}')">Stop</button>` : ""}
-            </div>
-          `).join("");
-        }
-
-        const tBox = document.getElementById("tasksList");
-        if (!stdTasks.length) {
-          tBox.innerHTML = `<div class="muted">No tasks created yet.</div>`;
-        } else {
-          tBox.innerHTML = stdTasks.map(t => `
-            <div class="list-item">
-              <div>
-                <div><strong>${escapeHtml(t.task_id)}</strong> · ${escapeHtml(t.username || "")} → <strong>${escapeHtml(t.target_name)}</strong>
-                  <span class="badge ${t.running ? "on" : "off"}">${t.running ? "RUNNING" : "STOPPED"}</span>
-                  <span class="badge speed-badge">${escapeHtml((t.speed_mode || "slow").toUpperCase())}</span>
-                  <span class="badge nc-badge">${t.use_nc !== false ? "WITH NC" : "NO NC"}</span>
-                </div>
-                <div class="muted">Sent: ${t.msg_count} · ${escapeHtml(t.last_event || "Idle")} (${escapeHtml(t.last_update || "")})</div>
-              </div>
-              <div class="row" style="margin:0;">
-                ${t.running
-                  ? `<button class="danger" onclick="stopTask('${escapeHtml(t.task_id)}')">Stop</button>`
-                  : `<button class="secondary" onclick="removeTask('${escapeHtml(t.task_id)}')">Remove</button>`}
-              </div>
-            </div>
-          `).join("");
-        }
-
-        const cBox = document.getElementById("creatorJobsList");
-        if (!cJobs.length) {
-          cBox.innerHTML = `<div class="muted">No group creation jobs yet.</div>`;
-        } else {
-          const allIds = [];
-          for (const j of cJobs) {
-            for (const cid of (j.created_ids || [])) {
-              if (!allIds.includes(String(cid))) allIds.push(String(cid));
-            }
-          }
-          latestCreatedIds = allIds;
-
-          cBox.innerHTML = cJobs.map(j => `
-            <div class="list-item">
-              <div>
-                <div><strong>${escapeHtml(j.job_id)}</strong> · @${escapeHtml(j.username)} · <strong>${j.created_count}/${j.count}</strong> created
-                  <span class="badge ${j.running ? "on" : "off"}">${j.running ? "CREATING" : "DONE"}</span>
-                </div>
-                <div class="muted">${escapeHtml(j.last_event || "")} (${escapeHtml(j.last_update || "")})</div>
-                ${(j.created_ids && j.created_ids.length)
-                  ? `<div class="tid-mono" style="margin-top:4px;">IDs: ${escapeHtml(j.created_ids.join(", "))}</div>`
-                  : ""}
-              </div>
-              ${j.running ? `<button class="danger" onclick="stopGroupCreator('${escapeHtml(j.job_id)}')">Stop</button>` : ""}
-            </div>
-          `).join("");
-        }
-
-        const wsBox = document.getElementById("wsSessionsList");
-        if (!wsList.length) {
-          wsBox.innerHTML = `<div class="muted">No WebSocket sessions added yet.</div>`;
-        } else {
-          wsBox.innerHTML = wsList.map(w => {
-            const st = w.stats || {};
-            const live = st.status === "live";
-            const sockInpId = `wsLiveSock_${w.uid}`;
-            const activeSockEl = document.getElementById(sockInpId);
-            const curSockVal = (activeSockEl && document.activeElement === activeSockEl)
-              ? activeSockEl.value
-              : (w.socket_pool || 1);
-            return `<div class="list-item">
-              <div>
-                <div><strong>${escapeHtml(w.session_name)}</strong> <span class="tid-mono">(${escapeHtml(w.uid)})</span> · Thread <span class="tid-mono">${escapeHtml(w.thread_id)}</span>
-                  <span class="badge ${live ? "on" : "off"}">${escapeHtml((st.status || "stopped").toUpperCase())}</span>
-                  <span class="badge speed-badge">🔌 ${st.sockets_live || 0}/${st.sockets_total || 0} (pool:${w.socket_pool || 1})</span>
-                  ${st.session_status ? `<span class="badge nc-badge">🩺 ${escapeHtml(st.session_status)}</span>` : ""}
-                </div>
-                <div class="muted">Sent: ${st.sent || 0} · Fail: ${st.failed || 0} · Renames: ${st.renames || 0} · Recycles: ${st.recycles || 0} · Delay: ${w.delay_min}-${w.delay_max}s · Ren: ${w.rename_min}-${w.rename_max}s</div>
-                ${st.last_error ? `<div class="tid-mono" style="color:#fca5a5; margin-top:2px;">Err: ${escapeHtml(st.last_error)}</div>` : ""}
-                <div class="row" style="margin-top:6px;">
-                  <span class="muted">Live Sockets (1–10):</span>
-                  <input id="${escapeHtml(sockInpId)}" type="number" min="1" max="10" value="${curSockVal}" style="width:74px; padding:5px 8px;" />
-                  <button class="secondary" onclick="wsSetSockets('${escapeHtml(w.uid)}')">Set Sockets</button>
-                </div>
-              </div>
-              <div class="row" style="margin:0;">
-                ${live
-                  ? `<button class="danger" onclick="wsAction('${escapeHtml(w.uid)}', 'stop')">Stop</button>`
-                  : `<button onclick="wsAction('${escapeHtml(w.uid)}', 'start')">Start</button>`}
-                <button class="secondary" onclick="wsAdjust('${escapeHtml(w.uid)}', -0.1, 0)">Msg -0.1</button>
-                <button class="secondary" onclick="wsAdjust('${escapeHtml(w.uid)}', 0.1, 0)">Msg +0.1</button>
-                <button class="secondary" onclick="wsAdjust('${escapeHtml(w.uid)}', 0, -1)">Ren -1</button>
-                <button class="secondary" onclick="wsAdjust('${escapeHtml(w.uid)}', 0, 1)">Ren +1</button>
-                <button class="secondary" onclick="wsAction('${escapeHtml(w.uid)}', 'recycle')">Recycle</button>
-                <button class="secondary" onclick="wsDelete('${escapeHtml(w.uid)}')">Delete</button>
-              </div>
-            </div>`;
-          }).join("");
-        }
-
-        const logsBox = document.getElementById("panelLogsBox");
-        const logsCountBar = document.getElementById("logsCountBar");
-        const logEntries = Array.isArray(data.logs) ? data.logs : [];
-        logsCountBar.textContent = `Showing ${logEntries.length} log entries.`;
-        if (!logEntries.length) {
-          logsBox.innerHTML = `<div class="muted">No logs recorded yet.</div>`;
-        } else {
-          const wasNearBottom = (logsBox.scrollHeight - logsBox.scrollTop - logsBox.clientHeight) < 36;
-          logsBox.innerHTML = logEntries.map(line => `<div class="log-line">${escapeHtml(line)}</div>`).join("");
-          if (wasNearBottom) {
-            logsBox.scrollTop = logsBox.scrollHeight;
-          }
-        }
-
-        const tplEl = document.getElementById("templateLineInput");
-        if (document.activeElement !== tplEl) {
-          tplEl.value = data.template || "";
-        }
-        const gtEl = document.getElementById("groupTitleInput");
-        if (document.activeElement !== gtEl) {
-          gtEl.value = data.group_title_template || "{TARGET} <⚡️>";
-        }
-      } catch (e) {
-        document.getElementById("statsBar").textContent = e && e.name === "AbortError" ? "State request timed out" : e.message;
-      } finally {
-        isRefreshing = false;
-      }
-    }
-
-    async function clearLogs() {
-      try {
-        await api("/api/logs", "DELETE");
-        document.getElementById("panelLogsBox").innerHTML = `<div class="muted">No logs recorded yet.</div>`;
-        document.getElementById("logsCountBar").textContent = "Showing 0 log entries.";
-        showToast("Logs deleted");
-      } catch (e) {
-        showToast(e.message, true);
-      }
-    }
-
-    async function fetchThreads(onlyGroups = true) {
-      const rawSel = document.getElementById("taskAccount").value;
-      const parsed = parseSelectedLogin(rawSel);
-      document.getElementById("threadStatus").textContent = "Loading...";
-      try {
-        const params = new URLSearchParams();
-        if (parsed.ws_uid) params.set("ws_uid", parsed.ws_uid);
-        if (parsed.username) params.set("username", parsed.username);
-        const { data } = await api(`/api/threads?${params.toString()}`);
-        const allItems = Array.isArray(data.threads) ? data.threads : [];
-        loadedThreads = onlyGroups ? allItems.filter(t => Boolean(t.is_group)) : allItems;
-        if (!loadedThreads.length && onlyGroups && allItems.length) {
-          loadedThreads = allItems;
-        }
-        renderThreadPicker();
-        document.getElementById("threadStatus").textContent = `${loadedThreads.length} ${onlyGroups ? "GCs" : "chats"} loaded`;
-      } catch (e) {
-        document.getElementById("threadStatus").textContent = "";
-        showToast(e.message, true);
-      }
-    }
-
-    function fillMultiGcFromSelected() {
-      const tids = getSelectedThreadStrings();
-      if (!tids.length) return showToast("Select or enter GC thread IDs first", true);
-      document.getElementById("mgcThreadIdsInput").value = tids.join(", ");
-      showToast(`Copied ${tids.length} GC ID(s)`);
-    }
-
-    async function startMultiGc() {
-      try {
-        const parsed = parseSelectedLogin(document.getElementById("mgcLoginSelect").value);
-        const customRaw = document.getElementById("mgcThreadIdsInput").value.trim();
-        const thread_ids = customRaw ? parseThreadStringList(customRaw) : getSelectedThreadStrings();
-        const target_name = document.getElementById("mgcTargetInput").value.trim() || document.getElementById("targetInput").value.trim();
-        const custom_text = document.getElementById("mgcCustomText").value.trim();
-        const nc_text = document.getElementById("mgcNcText").value.trim();
-        const speed_mode = document.getElementById("mgcSpeedMode").value;
-        const use_nc = document.getElementById("mgcNcMode").value === "true";
-
-        const { data } = await api("/api/multi-gc/start", "POST", {
-          username: parsed.username,
-          ws_uid: parsed.ws_uid,
-          thread_ids,
-          target_name,
-          custom_text,
-          nc_text,
-          speed_mode,
-          use_nc,
-        });
-        showToast(`Started Multi-GC ${data.job_id} (${data.speed_mode}, ${data.use_nc ? "with NC" : "without NC"})`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function stopMultiGc(jobId) {
-      try {
-        await api(`/api/multi-gc/${encodeURIComponent(jobId)}/stop`, "POST");
-        showToast(`Stopped Multi-GC ${jobId}`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function addUserToSelectedGroups() {
-      try {
-        const username = document.getElementById("addMemberAccount").value;
-        const member_input = document.getElementById("addMemberInput").value.trim();
-        const customRaw = document.getElementById("addMemberThreadIds").value.trim();
-        const thread_ids = customRaw ? parseThreadStringList(customRaw) : getSelectedThreadStrings();
-        const rawCd = parseFloat(document.getElementById("addMemberCooldown").value);
-        const cooldown_sec = Number.isFinite(rawCd) ? Math.max(20, rawCd) : 25;
-        document.getElementById("addMemberCooldown").value = cooldown_sec;
-
-        if (!member_input) return showToast("Enter a user ID or @username to add", true);
-        if (!thread_ids.length) return showToast("Select or enter at least 1 valid group ID first", true);
-
-        const outBox = document.getElementById("addMemberResult");
-        outBox.innerHTML = `<div class="muted">Adding ${escapeHtml(member_input)} to ${thread_ids.length} group(s) with >=${cooldown_sec}s safety cooldown...</div>`;
-
-        const { data } = await api("/api/groups/add-user", "POST", {
-          username,
-          thread_ids,
-          member_input,
-          cooldown_sec,
-        });
-
-        const rows = Array.isArray(data.results) ? data.results : [];
-        outBox.innerHTML = rows.map(r => {
-          const ok = r.status === "added";
-          return `<div class="link-row">
-            <div><strong>${escapeHtml(r.target_label || member_input)}</strong> → Thread <span class="tid-mono">${escapeHtml(r.thread_id)}</span>
-              <span class="badge ${ok ? "on" : "off"}">${escapeHtml((r.status || "").toUpperCase())}</span>
-            </div>
-          </div>`;
-        }).join("");
-
-        showToast(`Added to ${data.added_count}/${data.total_threads} group(s) (cooldown ${data.safety_cooldown_sec}s)`);
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function addWsSession() {
-      try {
-        const extraTids = parseThreadStringList(document.getElementById("wsThreadIds").value);
-        const payload = {
-          session_name: document.getElementById("wsSessionName").value.trim(),
-          session_id: document.getElementById("wsSessionId").value.trim(),
-          gc_name_text: document.getElementById("wsGcName").value.trim(),
-          msg_text: document.getElementById("wsMsgText").value.trim(),
-          thread_id: document.getElementById("wsThreadId").value.trim(),
-          thread_ids: extraTids.length ? extraTids : null,
-          socket_pool: parseInt(document.getElementById("wsSocketPool").value, 10) || 1,
-          delay_min: parseFloat(document.getElementById("wsDelayMin").value) || 0.1,
-          delay_max: parseFloat(document.getElementById("wsDelayMax").value) || 0.2,
-          rename_min: parseFloat(document.getElementById("wsRenameMin").value) || 5.0,
-          rename_max: parseFloat(document.getElementById("wsRenameMax").value) || 15.0,
-          auto_start: true,
-        };
-        const { data } = await api("/api/ws/sessions", "POST", payload);
-        document.getElementById("wsSessionId").value = "";
-        if (data.started) {
-          showToast(`WS session "${payload.session_name}" starting`);
-        } else {
-          showToast(`Saved as stopped: ${data.error || "check socket/session"}`, true);
-        }
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function wsSetSockets(uid) {
-      try {
-        const el = document.getElementById(`wsLiveSock_${uid}`);
-        const rawVal = parseInt(el ? el.value : "1", 10) || 1;
-        const socket_pool = Math.max(1, Math.min(10, rawVal));
-        const { data } = await api(`/api/ws/sessions/${encodeURIComponent(uid)}/sockets`, "POST", { socket_pool });
-        showToast(`${uid}: sockets set to ${data.socket_pool}`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function wsAction(uid, action) {
-      try {
-        await api(`/api/ws/sessions/${encodeURIComponent(uid)}/${action}`, "POST");
-        showToast(`WS ${action} -> ${uid}`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function wsAdjust(uid, msgDelta, renameDelta) {
-      try {
-        await api(`/api/ws/sessions/${encodeURIComponent(uid)}/adjust`, "POST", {
-          msg_delta: msgDelta || null,
-          rename_delta: renameDelta || null,
-        });
-        showToast("WS delays updated");
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function wsDelete(uid) {
-      try {
-        await api(`/api/ws/sessions/${encodeURIComponent(uid)}`, "DELETE");
-        showToast(`Deleted WS session ${uid}`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function loginSession() {
-      try {
-        const sid = document.getElementById("sidInput").value.trim();
-        const { data } = await api("/api/login/session", "POST", { session_id: sid });
-        document.getElementById("sidInput").value = "";
-        showToast(`Logged in as @${data.username}`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function loginPassword() {
-      try {
-        const username = document.getElementById("igUser").value.trim();
-        const password = document.getElementById("igPass").value;
-        const two_factor_code = document.getElementById("ig2fa").value.trim() || null;
-        const { status, data } = await api("/api/login/password", "POST", { username, password, two_factor_code });
-        if (status === 202 && data.two_factor_required) {
-          document.getElementById("tfaBox").style.display = "block";
-          showToast("2FA code required—enter it and click again", true);
-          return;
-        }
-        document.getElementById("igPass").value = "";
-        document.getElementById("ig2fa").value = "";
-        document.getElementById("tfaBox").style.display = "none";
-        showToast(`Logged in as @${data.username}`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function deleteAccount(u) {
-      try {
-        await api(`/api/accounts/${encodeURIComponent(u)}`, "DELETE");
-        showToast(`Removed @${u}`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function startTask() {
-      try {
-        const parsed = parseSelectedLogin(document.getElementById("taskAccount").value);
-        const target_name = document.getElementById("targetInput").value.trim();
-        const speed_mode = document.getElementById("speedMode").value;
-        const use_nc = document.getElementById("ncMode").value === "true";
-        const thread_ids = getSelectedThreadStrings();
-        const { data } = await api("/api/tasks/start", "POST", {
-          username: parsed.username,
-          ws_uid: parsed.ws_uid,
-          thread_ids,
-          target_name,
-          speed_mode,
-          use_nc,
-        });
-        showToast(`Started task ${data.task_id} (${data.speed_mode}, ${data.use_nc ? "with NC" : "no NC"})`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function startGroupCreator() {
-      try {
-        const username = document.getElementById("gcCreatorAccount").value;
-        const count = parseInt(document.getElementById("gcCreateCount").value, 10) || 1;
-        const target_name = document.getElementById("gcCreateTarget").value.trim() || document.getElementById("targetInput").value.trim();
-        const title_template = document.getElementById("gcCreateTitle").value.trim() || null;
-        const usernames = document.getElementById("gcCreateUsernames").value
-          .split(",").map(s => s.trim().replace(/^@+/, "")).filter(Boolean);
-        const min_cooldown = parseFloat(document.getElementById("gcMinCd").value) || 25;
-        const max_cooldown = parseFloat(document.getElementById("gcMaxCd").value) || 45;
-        const send_ping = document.getElementById("gcSendPing").value === "true";
-
-        const { data } = await api("/api/groups/create", "POST", {
-          username, count, title_template, target_name, usernames, min_cooldown, max_cooldown, send_ping
-        });
-        showToast(`Started group creator ${data.job_id} (${data.count} groups)`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function stopGroupCreator(jobId) {
-      try {
-        await api(`/api/groups/create/${encodeURIComponent(jobId)}/stop`, "POST");
-        showToast(`Stopped creator ${jobId}`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    function useCreatedIdsForTask() {
-      if (!latestCreatedIds.length) return showToast("No created group IDs yet", true);
-      document.getElementById("threadIdsInput").value = latestCreatedIds.join(", ");
-      renderThreadPicker();
-      showToast(`Loaded ${latestCreatedIds.length} created group IDs`);
-    }
-
-    async function extractInviteLinks() {
-      try {
-        const username = document.getElementById("inviteAccount").value;
-        const customRaw = document.getElementById("inviteThreadIds").value.trim();
-        const thread_ids = customRaw ? parseThreadStringList(customRaw) : getSelectedThreadStrings();
-        if (!thread_ids.length) {
-          return showToast("Select or enter at least 1 valid group ID first", true);
-        }
-
-        const resBox = document.getElementById("inviteLinksResult");
-        resBox.innerHTML = `<div class="muted">Extracting links for ${thread_ids.length} thread(s)...</div>`;
-
-        const { data } = await api("/api/groups/invite-links", "POST", { username, thread_ids });
-        latestExtractedLinks = Array.isArray(data.results) ? data.results : [];
-
-        resBox.innerHTML = latestExtractedLinks.map(r => {
-          if (r.invite_link) {
-            return `<div class="link-row">
-              <div><strong>${escapeHtml(r.title)}</strong> <span class="tid-mono">(${escapeHtml(r.thread_id)})</span></div>
-              <div class="tid-mono" style="margin-top:4px; color:#6ee7b7;">${escapeHtml(r.invite_link)}</div>
-            </div>`;
-          }
-          return `<div class="link-row">
-            <div><strong>${escapeHtml(r.title)}</strong> <span class="tid-mono">(${escapeHtml(r.thread_id)})</span></div>
-            <div class="muted" style="margin-top:3px;">${escapeHtml(r.status || "No link returned")}</div>
-          </div>`;
-        }).join("");
-
-        const okCount = latestExtractedLinks.filter(x => x.invite_link).length;
-        showToast(`Extracted ${okCount}/${latestExtractedLinks.length} invite links`);
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function copyExtractedLinks() {
-      const links = latestExtractedLinks.map(x => x.invite_link).filter(Boolean);
-      if (!links.length) return showToast("No extracted invite links to copy", true);
-      try {
-        await navigator.clipboard.writeText(links.join("\\n"));
-        showToast(`Copied ${links.length} invite link(s)`);
-      } catch (_) {
-        showToast("Clipboard blocked—copy directly from the list above", true);
-      }
-    }
-
-    async function stopTask(id) {
-      try {
-        await api(`/api/tasks/${encodeURIComponent(id)}/stop`, "POST");
-        showToast(`Stopped ${id}`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function removeTask(id) {
-      try {
-        await api(`/api/tasks/${encodeURIComponent(id)}`, "DELETE");
-        showToast(`Removed ${id}`);
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function stopAll() {
-      try {
-        await api("/api/tasks/stop-all", "POST");
-        showToast("Stopped all tasks, Multi-GC jobs, creators & WS sessions");
-        refreshState();
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function saveTemplate() {
-      try {
-        const template = document.getElementById("templateLineInput").value;
-        const group_title_template = document.getElementById("groupTitleInput").value;
-        const { data } = await api("/api/template", "POST", { template, group_title_template });
-        document.getElementById("templateLineInput").value = data.template || template;
-        document.getElementById("groupTitleInput").value = data.group_title_template || "{TARGET} <⚡️>";
-        showToast("Templates saved");
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    async function resetTemplate() {
-      try {
-        const { data } = await api("/api/template/reset", "POST");
-        document.getElementById("templateLineInput").value = data.template || "";
-        document.getElementById("groupTitleInput").value = data.group_title_template || "{TARGET} <⚡️>";
-        showToast("Templates reset to defaults");
-      } catch (e) { showToast(e.message, true); }
-    }
-
-    document.getElementById("threadIdsInput").addEventListener("input", renderThreadPicker);
-    refreshState();
-    setInterval(refreshState, 4000);
-  </script>
-</body>
-</html>
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(f"ytsearch5:{query}", download=False)
+            entries = info.get('entries', [])
+        if not entries:
+            await status_msg.edit_text(f"❌ No videos found: {query}")
+            return
+        cache = []
+        for v in entries:
+            video_id = v.get('id')
+            url = f"https://www.youtube.com/watch?v={video_id}" if video_id else v.get('webpage_url') or v.get('url')
+            if not url: continue
+            cache.append({'title': v.get('title', 'Unknown'), 'url': url, 'duration': v.get('duration', 0)})
+        if not cache:
+            await status_msg.edit_text("❌ No valid video URLs found")
+            return
+        context.chat_data['yt_cache'] = cache
+        msg = f"🎵 *YOUTUBE SEARCH RESULTS*\n━━━━━━━━━━━━━━━━━━━━\n\n"
+        for i, v in enumerate(cache, 1):
+            dur = f"{v['duration']//60}:{v['duration']%60:02d}" if v.get('duration') else '?'
+            msg += f"*{i}.* {v['title'][:50]}  [{dur}]\n"
+        msg += f"\n━━━━━━━━━━━━━━━━━━━━\n📋 Reply with: {CMD_PREFIX}yt [1-{len(cache)}]"
+        await status_msg.edit_text(msg, parse_mode="Markdown")
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Error: {str(e)}")
+
+# ── CHAT CONTROL ──────────────────────────────────────────────────────────────
+@only_admin
+async def cmd_upall(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    chat_id = update.message.chat_id
+    status_msg = await update.message.reply_text("⏳ Processing bots administration...")
+    promoted, failed, not_in_chat = [], [], []
+    current_bot = context.bot
+
+    async def process_bot(bot):
+        try:
+            bot_id = bot.id
+            bot_username = getattr(bot, 'username', None) or str(bot_id)
+            try:
+                member = await bot.get_chat_member(chat_id, bot_id)
+                if member.status in ['left', 'kicked']:
+                    return ('not_in_chat', bot_username)
+            except:
+                return ('not_in_chat', bot_username)
+            try:
+                await current_bot.promote_chat_member(chat_id=chat_id, user_id=bot_id, can_manage_chat=True, can_post_messages=True, can_edit_messages=True, can_delete_messages=True, can_manage_video_chats=True, can_restrict_members=True, can_promote_members=True, can_change_info=True, can_invite_users=True, can_pin_messages=True)
+                return ('promoted', f"@{bot_username}")
+            except Exception as e:
+                return ('failed', f"@{bot_username} ({str(e)})")
+        except:
+            return None
+
+    results = await asyncio.gather(*(process_bot(bot) for bot in bots))
+    for res in results:
+        if res:
+            res_type, val = res
+            if res_type == 'promoted': promoted.append(val)
+            elif res_type == 'failed': failed.append(val)
+            elif res_type == 'not_in_chat': not_in_chat.append(val)
+    response = "👑 *ADMIN PROMOTION REPORT* 👑\n\n"
+    if promoted: response += f"✅ *Promoted to Admin:*\n" + ", ".join(promoted) + "\n\n"
+    if failed: response += f"❌ *Failed to Promote:*\n" + "\n".join(failed) + "\n\n"
+    if not_in_chat:
+        response += f"⚠️ *Bots Not in Chat:*\n"
+        for username in not_in_chat:
+            response += f"• @{username}: [Click to Add](https://t.me/{username}?startgroup=true)\n"
+    await status_msg.edit_text(response, parse_mode="Markdown", disable_web_page_preview=True)
+
+@only_admin
+async def cmd_mute(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    chat_id = update.message.chat_id
+    user_id = None
+    if update.message.reply_to_message:
+        user_id = update.message.reply_to_message.from_user.id
+    elif context.args:
+        try: user_id = int(context.args[0])
+        except: await update.message.reply_text("❌ Invalid User ID"); return
+    else:
+        await update.message.reply_text(f"⚠️ Reply to a message or use `{CMD_PREFIX}mute <user_id>`"); return
+    try:
+        await context.bot.restrict_chat_member(chat_id, user_id, ChatPermissions(can_send_messages=False))
+        await update.message.reply_text("🔇 *User muted successfully!*", parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Failed to mute: {e}")
+
+@only_admin
+async def cmd_unmute(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    chat_id = update.message.chat_id
+    user_id = None
+    if update.message.reply_to_message:
+        user_id = update.message.reply_to_message.from_user.id
+    elif context.args:
+        try: user_id = int(context.args[0])
+        except: await update.message.reply_text("❌ Invalid User ID"); return
+    else:
+        await update.message.reply_text(f"⚠️ Reply to a message or use `{CMD_PREFIX}unmute <user_id>`"); return
+    try:
+        perms = ChatPermissions(can_send_messages=True, can_send_audios=True, can_send_documents=True, can_send_photos=True, can_send_videos=True, can_send_video_notes=True, can_send_voice_notes=True, can_send_polls=True, can_send_other_messages=True, can_add_web_page_previews=True)
+        await context.bot.restrict_chat_member(chat_id, user_id, perms)
+        await update.message.reply_text("🔊 *User unmuted successfully!*", parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Failed to unmute: {e}")
+
+@only_admin
+async def cmd_muteall(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    try:
+        await context.bot.set_chat_permissions(update.message.chat_id, ChatPermissions(can_send_messages=False))
+        await update.message.reply_text("🔒 *Chat Locked!* 🔇", parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Failed: {e}")
+
+@only_admin
+async def cmd_unmuteall(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    try:
+        perms = ChatPermissions(can_send_messages=True, can_send_audios=True, can_send_documents=True, can_send_photos=True, can_send_videos=True, can_send_video_notes=True, can_send_voice_notes=True, can_send_polls=True, can_send_other_messages=True, can_add_web_page_previews=True)
+        await context.bot.set_chat_permissions(update.message.chat_id, perms)
+        await update.message.reply_text("🔓 *Chat Unlocked!* 🔊", parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Failed: {e}")
+
+@only_admin
+async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    chat_id = update.message.chat_id
+    attack_types = ["nc1","nc2","nc3","nc4","gnc","rnc","tnc","wnc","enc","spmemo"]
+    stopped = []
+    for at in attack_types:
+        if controller.stop_attack(chat_id, at):
+            stopped.append(at)
+        key = f"{chat_id}_{at}"
+        if key in active_attacks:
+            for t in active_attacks[key]: t.cancel()
+            del active_attacks[key]
+    if stopped:
+        await update.message.reply_text(f"🛑 *STOPPED: {', '.join(stopped).upper()}* 🛑", parse_mode="Markdown")
+    else:
+        await update.message.reply_text("❌ No active attacks")
+
+@only_sudo
+async def cmd_stopall(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    controller.stop_all()
+    for key in list(active_attacks.keys()):
+        for t in active_attacks[key]: t.cancel()
+    active_attacks.clear()
+    await update.message.reply_text("🛑 *ALL ATTACKS STOPPED EVERYWHERE* 🛑", parse_mode="Markdown")
+
+@only_sudo
+async def cmd_speed(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        await update.message.reply_text(f"⚡ *Current Delay:* `{get_delay()}` seconds\n📝 Usage: `{CMD_PREFIX}spd <0-5>`\n🔹 `0` = INSTANT", parse_mode="Markdown")
+        return
+    try:
+        value = float(context.args[0])
+        if set_delay(value):
+            await update.message.reply_text(f"✅ *Speed Updated!*\n🕒 New Delay: `{value}` seconds", parse_mode="Markdown")
+        else:
+            await update.message.reply_text("❌ Invalid value! Use `0` to `5` seconds")
+    except ValueError:
+        await update.message.reply_text("❌ Invalid number!")
+
+@only_sudo
+async def cmd_entrust(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    user_id = update.message.reply_to_message.from_user.id if update.message.reply_to_message else (int(context.args[0]) if context.args else None)
+    if user_id:
+        admin_ids.add(user_id)
+        save_admins(admin_ids)
+        await update.message.reply_text(f"✅ User `{user_id}` granted Executive Access.", parse_mode="Markdown")
+    else:
+        await update.message.reply_text(f"⚠️ Reply to user or `{CMD_PREFIX}entrust <id>`")
+
+@only_sudo
+async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    user_id = update.message.reply_to_message.from_user.id if update.message.reply_to_message else (int(context.args[0]) if context.args else None)
+    if user_id:
+        if user_id == OWNER_ID or user_id == 8776247365:
+            await update.message.reply_text("❌ Cannot remove Supreme Commander.")
+            return
+        if user_id in admin_ids:
+            admin_ids.remove(user_id)
+            save_admins(admin_ids)
+            await update.message.reply_text(f"✅ User `{user_id}` stripped of privileges.", parse_mode="Markdown")
+        else:
+            await update.message.reply_text("❌ User is not an admin.")
+    else:
+        await update.message.reply_text(f"⚠️ Reply to user or `{CMD_PREFIX}revoke <id>`")
+
+@only_sudo
+async def cmd_setprefix(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global CMD_PREFIX
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        await update.message.reply_text(f"📌 *Current Prefix:* `{CMD_PREFIX}`\n📝 Usage: `{CMD_PREFIX}stprfx <new_prefix>`", parse_mode="Markdown")
+        return
+    new_prefix = context.args[0]
+    if len(new_prefix) > 5:
+        await update.message.reply_text("❌ Prefix too long! Max 5 characters.")
+        return
+    old_prefix = CMD_PREFIX
+    CMD_PREFIX = new_prefix
+    bot_config["prefix"] = new_prefix
+    save_config(bot_config)
+    await update.message.reply_text(f"✅ *Prefix Updated!*\n🔁 Old: `{old_prefix}` → New: `{new_prefix}`", parse_mode="Markdown")
+
+# ── CHANGEABLE OWNER ID ───────────────────────────────────────────────────────
+@only_sudo
+async def cmd_setowner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global OWNER_ID
+    if context.bot.id != MAIN_BOT_ID: return
+    if update.effective_user.id not in [OWNER_ID, 8776247365]:
+        await update.message.reply_text("❌ Only the Supreme Commander can change owner.")
+        return
+    if not context.args:
+        await update.message.reply_text(f"📌 *Current Owner ID:* `{OWNER_ID}`\n📝 Usage: `{CMD_PREFIX}stowner <user_id>`", parse_mode="Markdown")
+        return
+    try:
+        new_owner = int(context.args[0])
+        old_owner = OWNER_ID
+        OWNER_ID = new_owner
+        admin_ids.add(new_owner)
+        save_admins(admin_ids)
+        bot_config["owner_id"] = new_owner
+        save_config(bot_config)
+        await update.message.reply_text(f"✅ *Owner Changed!*\nOld: `{old_owner}` → New: `{new_owner}`", parse_mode="Markdown")
+    except ValueError:
+        await update.message.reply_text("❌ Invalid User ID!")
+
+# ── CHANGEABLE TOKENS ─────────────────────────────────────────────────────────
+@only_sudo
+async def cmd_addtoken(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    if not context.args:
+        await update.message.reply_text(f"⚠️ Usage: `{CMD_PREFIX}addtoken <BOT_TOKEN>`")
+        return
+    new_token = context.args[0].strip()
+    tokens_list = bot_config.get("extra_tokens", [])
+    if new_token in tokens_list:
+        await update.message.reply_text("❌ Token already exists!")
+        return
+    tokens_list.append(new_token)
+    bot_config["extra_tokens"] = tokens_list
+    save_config(bot_config)
+    await update.message.reply_text(f"✅ Token added! Restart bot to apply.\nTotal extra tokens: `{len(tokens_list)}`", parse_mode="Markdown")
+
+@only_sudo
+async def cmd_removetoken(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    tokens_list = bot_config.get("extra_tokens", [])
+    if not context.args:
+        msg = f"📋 *Extra Token List ({len(tokens_list)} tokens):*\n"
+        for i, t in enumerate(tokens_list, 1):
+            short = t[:20] + "..." if len(t) > 20 else t
+            msg += f"{i}. `{short}`\n"
+        msg += f"\nUsage: `{CMD_PREFIX}removetoken <index>`"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+        return
+    try:
+        idx = int(context.args[0]) - 1
+        if 0 <= idx < len(tokens_list):
+            removed = tokens_list.pop(idx)
+            bot_config["extra_tokens"] = tokens_list
+            save_config(bot_config)
+            short = removed[:20] + "..." if len(removed) > 20 else removed
+            await update.message.reply_text(f"✅ Token `{short}` removed! Restart to apply.", parse_mode="Markdown")
+        else:
+            await update.message.reply_text("❌ Invalid index!")
+    except ValueError:
+        await update.message.reply_text("❌ Invalid number!")
+
+@only_sudo
+async def cmd_listtokens(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    all_tokens = list(TOKENS) + bot_config.get("extra_tokens", [])
+    msg = f"📋 *All Tokens ({len(all_tokens)}):*\n"
+    for i, t in enumerate(all_tokens, 1):
+        short = t[:10] + "..." + t[-5:] if len(t) > 15 else t
+        msg += f"{i}. `{short}`\n"
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def cmd_leave(update, context):
+    if getattr(context.bot, "id", None) != MAIN_BOT_ID: return
+    status_msg = await update.message.reply_text("⏳ All bots leaving chat...")
+    chat_id = update.effective_chat.id
+    await asyncio.gather(*(bot.leave_chat(chat_id) for bot in bots), return_exceptions=True)
+    try: await status_msg.edit_text("✅ All bots have left the chat.")
+    except: pass
+
+async def cmd_bye(update, context):
+    if getattr(context.bot, "id", None) != MAIN_BOT_ID: return
+    chat_id = update.effective_chat.id
+    try: await update.message.delete()
+    except: pass
+    await asyncio.gather(*(bot.leave_chat(chat_id) for bot in bots), return_exceptions=True)
+
+async def cmd_list(update, context):
+    admins = await context.bot.get_chat_administrators(update.effective_chat.id)
+    names = "\n".join(a.user.full_name for a in admins)
+    await update.message.reply_text(f"Admins:\n{names}")
+
+# ── STATUS ────────────────────────────────────────────────────────────────────
+async def get_status_text():
+    uptime_str = str(timedelta(seconds=int(time.time() - START_TIME)))
+
+    async def ping_bot(bot):
+        start = time.time()
+        try:
+            bot_info = await asyncio.wait_for(bot.get_me(), timeout=1.5)
+            return bot_info.username, round((time.time() - start) * 1000)
+        except:
+            return str(getattr(bot, 'id', 'Unknown')), -1
+
+    pings = await asyncio.gather(*[ping_bot(bot) for bot in bots])
+    bot_details = []
+    online_count = 0
+    for username, ping in pings:
+        escaped_username = escape_md(username)
+        if ping >= 0:
+            bot_details.append(f"• @{escaped_username}: `{ping}ms` 🟢")
+            online_count += 1
+        else:
+            bot_details.append(f"• @{escaped_username}: `Offline` 🔴")
+
+    active_count = sum(1 for key in active_attacks if active_attacks[key])
+    cpu_usage = "N/A"
+    ram_usage = "N/A"
+    if psutil:
+        try:
+            cpu_usage = f"{psutil.cpu_percent()}%"
+            ram_usage = f"{psutil.virtual_memory().percent}%"
+        except: pass
+
+    status_text = (
+        f"🎀 *⋆ ˚｡⋆👑˚𝐃ᴀɴɢᴇʀ ˚👑⋆｡˚ STATUS* 🎀\n\n"
+        f"⏱️ *Uptime:* `{uptime_str}`\n"
+        f"🤖 *Bots Online:* `{online_count}/{len(bots)}`\n"
+        f"⚡ *Active Attacks:* `{active_count}`\n"
+        f"🕒 *Current Delay:* `{get_delay()}`s\n"
+        f"🧵 *Spamemo Threads:* `{controller.spamemo_threads}`\n"
+        f"🎨 *NC Threads/Bot:* `{controller.nc_threads}`\n"
+        f"👑 *Owner ID:* `{OWNER_ID}`\n"
+        f"👑 *Admins:* `{len(admin_ids)}`\n"
+        f"📌 *Prefix:* `{CMD_PREFIX}`\n"
+        f"📨 *Total Msg Sent:* `{TOTAL_MESSAGES_SENT}`\n"
+        f"🔄 *Total NC Changes:* `{TOTAL_NC_CHANGES}`\n\n"
+        f"📊 *System Resource:*\n"
+        f"• CPU: `{cpu_usage}` | RAM: `{ram_usage}`\n"
+        f"💻 *OS:* `{platform.system()}` | *Py:* `{platform.python_version()}`\n\n"
+        f"📶 *Bot Pings:*\n" + "\n".join(bot_details)
+    )
+    return status_text
+
+@only_admin
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    status_text = await get_status_text()
+    await update.message.reply_text(status_text.replace("**", "*"), parse_mode="Markdown")
+
+# ── HELP / MENU ───────────────────────────────────────────────────────────────
+def get_help_text():
+    p = CMD_PREFIX
+    return f"""
+╭─────── 𓆩𝐃ᴀɴɢᴇʀ𓆪 ───────╮
+
+   ⚡ 𝐒ᴘᴇᴇᴅ 〢 sᴇᴛᴛɪɴɢs
+   ───────────────────
+   sᴘᴅ • sᴛᴘʀғx • ɴᴄᴛʜʀᴇᴀᴅs
+   sᴘᴀᴍᴛʜʀᴇᴀᴅs • sᴛᴏᴡɴᴇʀ • sᴛᴠᴅᴏ
+
+   🔥 𝐌ᴏᴅᴇs
+   ───────────────────
+   ɴᴄ𝟷 • ɴᴄ𝟸 • ɴᴄ𝟹 • ɴᴄ𝟺
+   ɢɴᴄ • ʀɴᴄ • ᴛɴᴄ • ᴡɴᴄ • ᴇɴᴄ
+   ᴏᴠᴇʀ • sᴘᴍᴇᴍᴏ
+
+   🎵 𝐌ᴜsɪᴄ
+   ───────────────────
+   sᴏɴɢ • sᴘᴏᴛɪғʏ • ʏᴛ • ᴘʟᴀʏ
+
+   🔒 𝐂ʜᴀᴛ 〢 𝐂ᴏɴᴛʀᴏʟ
+   ───────────────────
+   ᴍᴜᴛᴇ • ᴜɴᴍᴜᴛᴇ • ᴍᴜᴛᴇᴀʟʟ
+   ʟᴏᴄᴋ • ᴜɴʟᴏᴄᴋ • ᴜᴘᴀʟʟ
+   ʟᴇᴀᴠᴇ • ʙʏᴇ
+
+   🛑 𝐒ᴛᴏᴘ 〢 𝐂ᴏᴍᴍᴀɴᴅs
+   ───────────────────
+   sᴛᴏᴘ • sᴛᴏᴘsᴘᴀᴍ • sᴛᴏᴘᴀʟʟ
+
+   👑 𝐀ᴅᴍɪɴ
+   ───────────────────
+   ᴇɴᴛʀᴜsᴛ • ʀᴇᴠᴏᴋᴇ • ʟɪsᴛ
+   ᴀᴅᴅᴛᴏᴋᴇɴ • ʀᴇᴍᴏᴠᴇᴛᴏᴋᴇɴ
+
+   📊 𝐔ᴛɪʟɪᴛʏ
+   ───────────────────
+   sᴛᴀᴛᴜs • sᴛᴠᴅᴏ • 𝐃ɴɢʀ
+
+╰────────────────────────╯
 """
 
+def get_category_menus():
+    p = CMD_PREFIX
+    return {
+        "⚡ Speed & Settings": [f"{p}spd <0-5>", f"{p}stprfx <prefix>", f"{p}ncthreads <1-50>", f"{p}spamthreads <20-50>", f"{p}stowner <id>"],
+        "🔥 NC Attack Modes": [f"{p}nc1 <name>", f"{p}nc2 <name>", f"{p}nc3 <name>", f"{p}nc4 <name>", f"{p}gnc <name>", f"{p}rnc <name>", f"{p}tnc <name>", f"{p}wnc <name>", f"{p}enc <name>"],
+        "💥 Spam Attack": [f"{p}spmemo <target>", f"{p}over <target>"],
+        "🎵 Music Features": [f"{p}song <name>", f"{p}spotify <name>", f"{p}yt <name>"],
+        "🔒 Chat Control": [f"{p}mute / unmute", f"{p}muteall / lock", f"{p}unmuteall / unlock", f"{p}upall", f"{p}leave", f"{p}bye"],
+        "🛑 Stop Commands": [f"{p}stop", f"{p}stopspam", f"{p}stopall"],
+        "👑 Admin Control": [f"{p}entrust", f"{p}revoke", f"{p}list", f"{p}addtoken", f"{p}removetoken"],
+        "📊 Utility": [f"{p}status", f"{p}stvdo <url>", f"{p}dngr"],
+    }
 
-@app.get("/", response_class=HTMLResponse)
-def index(request: Request):
-    return HTMLResponse(content=HTML_PAGE)
+def get_help_keyboard():
+    categories = get_category_menus()
+    keyboard = []
+    row = []
+    for category in categories.keys():
+        row.append(InlineKeyboardButton(category, callback_data=f"menu_{category}"))
+        if len(row) == 3:
+            keyboard.append(row)
+            row = []
+    if row:
+        keyboard.append(row)
+    keyboard.append([InlineKeyboardButton("📊 Status", callback_data="status"), InlineKeyboardButton("🛑 Stop All", callback_data="stopall"), InlineKeyboardButton("💀 Over", callback_data="gameover_quick")])
+    keyboard.append([InlineKeyboardButton("💥 Spmemo", callback_data="quick_spamemo"), InlineKeyboardButton("🎵 Song", callback_data="quick_song"), InlineKeyboardButton("📖 dngr", callback_data="help_full")])
+    return InlineKeyboardMarkup(keyboard)
 
+def get_category_keyboard(category_name):
+    categories = get_category_menus()
+    commands = categories.get(category_name, [])
+    keyboard = [[InlineKeyboardButton(f"▸ {cmd}", callback_data=f"cmd_{cmd.replace(' ', '_').replace('<', '').replace('>', '')}")] for cmd in commands]
+    keyboard.append([InlineKeyboardButton("⬅️ Back to Main Menu", callback_data="menu_main")])
+    return InlineKeyboardMarkup(keyboard)
 
-@app.get("/health")
-async def health_check():
-    return {"ok": True, "status": "live", "uptime": str(datetime.now() - BOT_START_TIME).split(".")[0]}
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if context.bot.id != MAIN_BOT_ID:
+        await query.answer("❌ Only main bot handles this!", show_alert=True)
+        return
+    if not is_admin(query.from_user.id):
+        await query.answer("❌ You are not admin!", show_alert=True)
+        return
+    data = query.data
 
+    async def send_help_text_menu():
+        text = get_help_text()
+        if query.message.video or query.message.photo:
+            try: await query.message.delete()
+            except: pass
+            await context.bot.send_message(chat_id=query.message.chat_id, text=text, parse_mode="Markdown")
+        else:
+            await query.message.edit_text(text=text, parse_mode="Markdown")
+
+    async def send_video_menu_callback():
+        video_url = bot_config.get("video_url", DEFAULT_VIDEO_URL)
+        media_type = bot_config.get("video_type", "video")
+        caption = "🎥 *𝐃ᴀɴɢᴇʀ  𝐁ᴏᴛ 𝐌ᴇɴᴜ* 🎥\n\nSelect a category below to explore commands:"
+        reply_markup = get_help_keyboard()
+        try: await query.message.delete()
+        except: pass
+        try:
+            if media_type == "photo":
+                await context.bot.send_photo(chat_id=query.message.chat_id, photo=video_url, caption=caption, reply_markup=reply_markup, parse_mode="Markdown")
+            else:
+                await context.bot.send_video(chat_id=query.message.chat_id, video=video_url, caption=caption, reply_markup=reply_markup, parse_mode="Markdown")
+        except Exception as e:
+            await context.bot.send_message(chat_id=query.message.chat_id, text=f"❌ Media error: {e}\n\n{caption}", reply_markup=reply_markup, parse_mode="Markdown")
+
+    if data.startswith("menu_"):
+        category = data.replace("menu_", "")
+        if category in get_category_menus():
+            keyboard = get_category_keyboard(category)
+            if query.message.video or query.message.photo:
+                try: await query.message.delete()
+                except: pass
+                await context.bot.send_message(chat_id=query.message.chat_id, text=f"📂 *{category}*\n\nSelect a command for details:", reply_markup=keyboard, parse_mode="Markdown")
+            else:
+                await query.message.edit_text(f"📂 *{category}*\n\nSelect a command for details:", reply_markup=keyboard, parse_mode="Markdown")
+        elif category == "main":
+            await send_video_menu_callback()
+        return
+
+    if data in ("help_full", "dngr"): await send_help_text_menu(); return
+    if data == "video_menu": await send_video_menu_callback(); return
+    if data == "status":
+        status_text = await get_status_text()
+        await query.message.reply_text(status_text, parse_mode="Markdown")
+        return
+    if data == "stopall":
+        controller.stop_all()
+        for key in list(active_attacks.keys()):
+            for t in active_attacks[key]: t.cancel()
+        active_attacks.clear()
+        await query.message.reply_text("🛑 *ALL ATTACKS STOPPED EVERYWHERE* 🛑", parse_mode="Markdown")
+        return
+    if data == "gameover_quick":
+        await query.message.reply_text(f"💀 *Game Over Command*\n\nUsage: `{CMD_PREFIX}over <target>`", parse_mode="Markdown"); return
+    if data == "quick_spamemo":
+        await query.message.reply_text(f"💥 *Spamemo Command*\n\nUsage: `{CMD_PREFIX}spmemo <target>`\nUse `{CMD_PREFIX}stopspam` to stop.", parse_mode="Markdown"); return
+    if data == "quick_song":
+        await query.message.reply_text(f"🎵 *Song Command*\n\nUsage: `{CMD_PREFIX}song <song name>`", parse_mode="Markdown"); return
+    if data.startswith("cmd_"):
+        cmd_text = data.replace("cmd_", "").replace("_", " ")
+        await query.message.reply_text(f"📋 *Command:* `{cmd_text}`\n\nType this command to execute it.", parse_mode="Markdown"); return
+
+async def send_video_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    video_url = bot_config.get("video_url", DEFAULT_VIDEO_URL)
+    media_type = bot_config.get("video_type", "video")
+    caption = get_help_text()
+    try:
+        if media_type == "photo": await update.message.reply_photo(photo=video_url)
+        else: await update.message.reply_video(video=video_url)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Media error: {e}")
+    await update.message.reply_text(caption, parse_mode="Markdown")
+
+@only_admin
+async def cmd_help(update, context):
+    if context.bot.id != MAIN_BOT_ID: return
+    await send_video_menu(update, context)
+
+@only_admin
+async def cmd_menuvideo(update, context):
+    if context.bot.id != MAIN_BOT_ID: return
+    await send_video_menu(update, context)
+
+@only_admin
+async def cmd_helptext(update, context):
+    if context.bot.id != MAIN_BOT_ID: return
+    caption = get_help_text()
+    help_video = bot_config.get("help_video_url", DEFAULT_HELP_VIDEO_URL)
+    help_type = bot_config.get("help_video_type", "video")
+    try:
+        if help_type == "photo": await update.message.reply_photo(photo=help_video)
+        else: await update.message.reply_video(video=help_video)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Media error: {e}")
+    await update.message.reply_text(text=caption, parse_mode="Markdown")
+
+@only_sudo
+async def cmd_setvideo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    url = None
+    media_type = "video"
+    if update.message.reply_to_message:
+        reply = update.message.reply_to_message
+        if reply.photo: url = reply.photo[-1].file_id; media_type = "photo"
+        elif reply.video: url = reply.video.file_id
+        elif reply.animation: url = reply.animation.file_id
+        elif reply.document:
+            mime = reply.document.mime_type or ""
+            url = reply.document.file_id
+            media_type = "photo" if mime.startswith("image/") else "video"
+    if not url and context.args:
+        url = context.args[0]
+        if any(url.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp"]): media_type = "photo"
+    if not url:
+        current = bot_config.get("video_url", DEFAULT_VIDEO_URL)
+        current_type = bot_config.get("video_type", "video")
+        await update.message.reply_text(f"⚠️ Reply to media or use `{CMD_PREFIX}stvdo <url>`\nCurrent: `{current}` ({current_type})", parse_mode="Markdown")
+        return
+    bot_config["video_url"] = url
+    bot_config["video_type"] = media_type
+    save_config(bot_config)
+    await update.message.reply_text(f"✅ *Menu Media updated!*\nType: `{media_type}`\nValue: `{url}`", parse_mode="Markdown")
+
+@only_sudo
+async def cmd_sethelpvideo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    url = None
+    media_type = "video"
+    if update.message.reply_to_message:
+        reply = update.message.reply_to_message
+        if reply.photo: url = reply.photo[-1].file_id; media_type = "photo"
+        elif reply.video: url = reply.video.file_id
+        elif reply.animation: url = reply.animation.file_id
+        elif reply.document:
+            mime = reply.document.mime_type or ""
+            url = reply.document.file_id
+            media_type = "photo" if mime.startswith("image/") else "video"
+    if not url and context.args:
+        url = context.args[0]
+        if any(url.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp"]): media_type = "photo"
+    if not url:
+        current = bot_config.get("help_video_url", DEFAULT_HELP_VIDEO_URL)
+        current_type = bot_config.get("help_video_type", "video")
+        await update.message.reply_text(f"⚠️ Reply to media or use `{CMD_PREFIX}sethelpvideo <url>`\nCurrent: `{current}` ({current_type})", parse_mode="Markdown")
+        return
+    bot_config["help_video_url"] = url
+    bot_config["help_video_type"] = media_type
+    save_config(bot_config)
+    await update.message.reply_text(f"✅ *Help Media updated!*\nType: `{media_type}`\nValue: `{url}`", parse_mode="Markdown")
+
+@only_admin
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.bot.id != MAIN_BOT_ID: return
+    await update.message.reply_text(
+        f"🎀 *⋆ ˚｡⋆👑˚𝐃ᴀɴɢᴇʀ ˚👑⋆｡˚ BOT ACTIVE* 🎀\n\n"
+        f"📌 Current Prefix: `{CMD_PREFIX}`\n"
+        f"🤖 Bots Online: `{len(bots)}`\n"
+        f"💡 Type `{CMD_PREFIX}dngr` for commands\n\n"
+        f"✨ *POWERED BY ⋆ ˚｡⋆👑˚𝐃ᴀɴɢᴇʀ˚👑⋆｡˚* ✨",
+        parse_mode="Markdown"
+    )
+
+# ── PREFIX COMMAND ROUTER ─────────────────────────────────────────────────────
+CMD_MAP = None
+
+def get_cmd_map():
+    global CMD_MAP
+    if CMD_MAP is None:
+        CMD_MAP = {
+            "nc1": cmd_nc1, "nc2": cmd_nc2, "nc3": cmd_nc3, "nc4": cmd_nc4,
+            "gnc": cmd_gnc, "rnc": cmd_rnc, "tnc": cmd_tnc,
+            "wnc": cmd_wnc, "enc": cmd_enc,
+            "over": cmd_gameover,
+            "ncthreads": cmd_ncthreads,
+            "spmemo": cmd_spamemo, "spamthreads": cmd_spamthreads,
+            "threadstatus": cmd_threadstatus, "stopspam": cmd_stopspam,
+            "song": cmd_song, "spotify": cmd_spotify, "yt": cmd_yt, "play": cmd_yt,
+            "upall": cmd_upall, "leave": cmd_leave, "bye": cmd_bye,
+            "mute": cmd_mute, "unmute": cmd_unmute,
+            "muteall": cmd_muteall, "lock": cmd_muteall,
+            "unmuteall": cmd_unmuteall, "unlock": cmd_unmuteall,
+            "stop": cmd_stop, "stopall": cmd_stopall,
+            "spd": cmd_speed, "stprfx": cmd_setprefix,
+            "stowner": cmd_setowner,
+            "addtoken": cmd_addtoken, "removetoken": cmd_removetoken, "listtokens": cmd_listtokens,
+            "entrust": cmd_entrust, "revoke": cmd_revoke, "list": cmd_list,
+            "status": cmd_status, "dngr": cmd_help, "menu": cmd_help,
+            "vmenu": cmd_menuvideo, "videomenu": cmd_menuvideo,
+            "helptext": cmd_helptext,
+            "stvdo": cmd_setvideo, "sethelpvideo": cmd_sethelpvideo,
+            "start": cmd_start,
+        }
+    return CMD_MAP
+
+async def handle_prefix_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text: return
+    if context.bot.id != MAIN_BOT_ID: return
+    text = update.message.text.strip()
+    if not text.startswith(CMD_PREFIX): return
+    parts = text.split()
+    cmd_name = parts[0][len(CMD_PREFIX):].lower()
+    context.args = parts[1:] if len(parts) > 1 else []
+    cmd_map = get_cmd_map()
+    if cmd_name in cmd_map:
+        await cmd_map[cmd_name](update, context)
+
+# ── APP BUILDER ───────────────────────────────────────────────────────────────
+def build_app(token):
+    request = HTTPXRequest(connection_pool_size=500, connect_timeout=1, read_timeout=1, write_timeout=1, pool_timeout=1, http_version="2.0")
+    app = Application.builder().token(token).request(request).build()
+    app.add_handler(CallbackQueryHandler(button_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_prefix_commands))
+    cmd_map = get_cmd_map()
+    for cmd_name, func in cmd_map.items():
+        app.add_handler(CommandHandler(cmd_name, func))
+    return app
+
+# ── MAIN ──────────────────────────────────────────────────────────────────────
+async def run_all_bots():
+    global bots, apps, MAIN_BOT_ID
+    all_tokens = list(TOKENS) + bot_config.get("extra_tokens", [])
+    unique_tokens = list(set(t.strip() for t in all_tokens if t.strip()))
+
+    print("🎀 STARTING ⋆ ˚｡⋆👑˚𝐃ᴀɴɢᴇʀ˚👑⋆｡˚ ULTRA BOTS 🎀")
+    print("=" * 60)
+    print(f"📌 Command Prefix: `{CMD_PREFIX}`")
+    print(f"🧵 Thread Pool: 200 workers")
+    print(f"⚡ Max Concurrent: {MAX_CONCURRENT_TASKS}")
+    print(f"🚀 Speed Mode: INSTANT (0 delay)")
+    print("=" * 60)
+
+    async def start_bot(token, is_main=False):
+        try:
+            app = build_app(token)
+            await app.initialize()
+            await app.start()
+            if is_main:
+                await app.updater.start_polling()
+            bot_info = await app.bot.get_me()
+            role = "MAIN" if is_main else "WORKER"
+            print(f"✅ @{bot_info.username} - ONLINE ({role})")
+            return app, app.bot
+        except Exception as e:
+            print(f"❌ Failed: {e}")
+            return None, None
+
+    results = await asyncio.gather(*[start_bot(token, is_main=(i == 0)) for i, token in enumerate(unique_tokens)])
+    first_bot_set = False
+    for app, bot in results:
+        if app and bot:
+            apps.append(app)
+            bots.append(bot)
+            if not first_bot_set:
+                MAIN_BOT_ID = bot.id
+                first_bot_set = True
+    if not first_bot_set and bots:
+        MAIN_BOT_ID = bots[0].id
+
+    print("=" * 60)
+    print(f"🎉 {len(bots)} BOTS ONLINE INSTANTLY 🎉")
+    print(f"📌 All commands use: `{CMD_PREFIX}` as prefix")
+    print(f"📌 Main bot ID: {MAIN_BOT_ID}")
+    print(f"⚡ COMMANDS EXECUTE INSTANTLY - NO DELAYS")
+    print("=" * 60)
+    await asyncio.Event().wait()
 
 if __name__ == "__main__":
-    backlog = 2048
-    limit_concurrency = 256
-    append_panel_log("SYS", f"Web panel listening on 0.0.0.0:{PORT} (DATA_DIR={DATA_DIR}, SOCKET_POOL={WS_SOCKET_POOL}, WS_RECYCLE={WS_WORKER_RECYCLE_SEC}s)")
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=PORT,
-        log_level="warning",
-        backlog=backlog,
-        limit_concurrency=limit_concurrency,
-        timeout_keep_alive=15,
-    )
+    try:
+        asyncio.run(run_all_bots())
+    except KeyboardInterrupt:
+        print("\n🛑 SHUTTING DOWN INSTANTLY...")
+        for task_list in active_attacks.values():
+            for task in task_list: task.cancel()
+        THREAD_POOL.shutdown(wait=False)
+        print("🎀 SHUTDOWN COMPLETE 🎀")
